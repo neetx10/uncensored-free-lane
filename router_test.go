@@ -626,3 +626,25 @@ func TestTokensAreLogged(t *testing.T) {
 		want(t, "logged", []int{r.TokensIn, r.TokensOut, r.TokensCached}, []int{100, 5, 80})
 	}
 }
+
+// Audio is refused by name, not as a conversation that is too long.
+func TestAudioIsRefused(t *testing.T) {
+	f := setup(t, always)
+	clip := strings.Repeat("A", 1<<20)
+	for name, c := range map[string]struct{ path, body string }{
+		"chat":      {chatPath, `{"model":"auto-free","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"format":"wav","data":"` + clip + `"}}]}]}`},
+		"by link":   {chatPath, `{"model":"a","messages":[{"role":"user","content":[{"type":"audio_url","audio_url":{"url":"x"}}]}]}`},
+		"responses": {"/responses", `{"model":"auto-free","input":[{"type":"input_audio","input_audio":{"data":"x"}}]}`},
+	} {
+		resp, body := f.do("POST", "/v1"+c.path, c.body)
+		want(t, name+" status", resp.StatusCode, 400)
+		want(t, name+" code", strings.Contains(body, `"code":"audio_not_supported"`), true)
+	}
+	want(t, "nothing sent", f.sent(), "")
+	want(t, "logged", f.records()[0].Outcome, "audio_not_supported")
+
+	// Naming the type in text or in a tool is not sending audio.
+	resp, _ := f.do("POST", "/v1"+chatPath, `{"model":"auto-free","messages":[{"role":"user","content":"what is \"input_audio\"?"}],`+
+		`"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"input_audio":{"type":"string"}}}}}]}`)
+	want(t, "words about audio", resp.StatusCode, 200)
+}

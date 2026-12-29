@@ -22,7 +22,8 @@ type Request struct {
 	outputField     string
 	output          int
 	Tools, Images   bool
-	Context         int // estimated input tokens
+	Audio           bool // no free model takes it
+	Context         int  // estimated input tokens
 	Conversation    [16]byte
 	Hash            [32]byte
 	hasConversation bool
@@ -71,6 +72,7 @@ func ParseRequest(path, agent string, raw []byte) (*Request, error) {
 		list = value("input")
 	}
 	r.Conversation, r.hasConversation = conversationKey(agent, list)
+	r.Audio = hasAudio(list)
 
 	// Other gateways use these to pick models; they never influence routing.
 	drop := append([]string{"model", "models", "route", "provider"}, outputFields...)
@@ -131,6 +133,38 @@ func imageBytes(b []byte) (n int) {
 		}
 		n, b = n+end, b[end:]
 	}
+}
+
+// hasAudio reports whether a message carries audio. A tool or a text that only
+// names these types does not count.
+func hasAudio(list []byte) (found bool) {
+	// Looking first avoids walking large conversations that cannot hold any.
+	if !bytes.Contains(list, []byte(`"input_audio"`)) && !bytes.Contains(list, []byte(`"audio_url"`)) {
+		return false
+	}
+	var look func(item []byte)
+	look = func(item []byte) {
+		_ = each(item, '{', func(m member) bool {
+			switch m.key {
+			case "type":
+				var kind string
+				_ = json.Unmarshal(m.value, &kind)
+				found = found || kind == "input_audio" || kind == "audio_url"
+			case "content":
+				_ = each(m.value, '[', func(part member) bool {
+					look(part.value)
+					return !found
+				})
+			}
+			return !found
+		})
+	}
+	// The Responses API takes parts as items too, not only inside messages.
+	_ = each(list, '[', func(m member) bool {
+		look(m.value)
+		return !found
+	})
+	return found
 }
 
 // conversationKey identifies a conversation by its agent and first user message,

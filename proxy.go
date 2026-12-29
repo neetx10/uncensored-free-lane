@@ -511,6 +511,12 @@ func (rt *Router) giveUp(w http.ResponseWriter, c *call, last *failure) {
 }
 
 func (rt *Router) candidates(st *State, req *Request) (ids []string, status int, code, msg string) {
+	// Said plainly: counted as text, audio would look like a conversation that is
+	// too long, and the caller would keep shortening it.
+	if req.Audio {
+		return nil, http.StatusBadRequest, "audio_not_supported",
+			"Audio is not supported. Send speech as text, and remove audio from earlier messages."
+	}
 	models := rt.models(st)
 	if len(models) == 0 {
 		return nil, http.StatusServiceUnavailable, "no_free_models", "No free models are available right now."
