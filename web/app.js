@@ -258,13 +258,17 @@ const views = {
       el("div", { class: "row" }, input("agent", "Agent name"), input("model", "Model ID"),
         el("label", null, el("input", { type: "checkbox", checked: filters.errors,
           onchange: e => { filters.errors = e.target.checked; e.target.blur(); render(); } }), " Problems only")),
-      panel("Last 100 requests", table(["Time", "Agent", "Asked for", "Route taken", "Result", "Waited", "Total", "Tokens in / out"], rows.map(r => [
-        new Date(r.time).toLocaleString(), r.agent, r.requested,
-        el("div", { class: "chain" }, (r.attempts || []).map((a, i) => [i > 0 && "→",
-          pill(a.result === "ok" ? "good" : "bad", a.model + (a.key ? " [" + a.key + "]" : "") + (a.result === "ok" ? "" : ": " + a.result) + " · " + secs(a.ms))])),
-        pill(r.status >= 400 ? "bad" : "good", r.status + " " + r.outcome),
-        secs(r.wait_ms), secs(r.total_ms), num(r.tokens_in) + " / " + num(r.tokens_out),
-      ]))),
+      panel("Last 100 requests", table(["Time", "Agent", "Asked for", "Route taken", "Result", "Tokens in / out", "Took"], rows.map(r => {
+        const at = new Date(r.time);
+        return [
+          el("div", { class: "stack" }, at.toLocaleTimeString(), el("small", null, at.toLocaleDateString())), r.agent, r.requested,
+          el("div", { class: "chain" }, (r.attempts || []).map((a, i) => [i > 0 && "→",
+            pill(a.result === "ok" ? "good" : "bad", a.model + (a.key ? " [" + a.key + "]" : "") + (a.result === "ok" ? "" : ": " + a.result) + " · " + secs(a.ms))])),
+          pill(r.status >= 400 ? "bad" : "good", r.status + " " + r.outcome),
+          el("div", { class: "stack" }, num(r.tokens_in) + " / " + num(r.tokens_out), r.tokens_cached > 0 && el("small", null, num(r.tokens_cached) + " cached")),
+          el("div", { class: "stack" }, secs(r.total_ms), r.wait_ms >= 100 && el("small", null, "waited " + secs(r.wait_ms))),
+        ];
+      }))),
     ];
   },
 

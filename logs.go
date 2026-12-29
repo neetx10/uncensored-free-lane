@@ -158,7 +158,9 @@ type Record struct {
 	TotalMS   int64     `json:"total_ms"`
 	TokensIn  int       `json:"tokens_in"`
 	TokensOut int       `json:"tokens_out"`
-	Attempts  []Attempt `json:"attempts,omitempty"`
+	// TokensCached is the part of TokensIn the provider had cached.
+	TokensCached int       `json:"tokens_cached,omitempty"`
+	Attempts     []Attempt `json:"attempts,omitempty"`
 }
 
 type Audit struct {

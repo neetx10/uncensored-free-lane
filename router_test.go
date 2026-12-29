@@ -565,3 +565,64 @@ func TestLogKeepsNewestWithinLimit(t *testing.T) {
 		}
 	}
 }
+
+// A provider may count more tokens than our estimate and refuse. A model with
+// more room gets the request; one with no more room is not asked.
+func TestTooLongMovesToABiggerModel(t *testing.T) {
+	refuse := map[string]bool{"b": true}
+	f := setup(t, func(w http.ResponseWriter, _ *http.Request, m string, _ int) {
+		if refuse[m] {
+			fail(w, 400, "context_length_exceeded", "")
+			return
+		}
+		ok(w)
+	})
+	f.rt.store.Update(func(st *State) error { st.Order = []string{"b", "c", "a"}; return nil })
+
+	resp, _ := f.chat("auto-free")
+	want(t, "status", resp.StatusCode, 200)
+	want(t, "c is no roomier than b", f.sent(), "b:free,a:free")
+	want(t, "not a model failure", f.rt.health.Snapshot("b").Failures, 0)
+
+	resp, body := f.chat("b")
+	want(t, "an exact model is not swapped", resp.StatusCode, 400)
+	want(t, "sent once", f.sent(), "b:free")
+
+	refuse = map[string]bool{"a": true, "b": true, "c": true}
+	resp, body = f.chat("auto-free")
+	want(t, "status when nothing fits", resp.StatusCode, 400)
+	want(t, "the caller is told why "+body, strings.Contains(body, `"code":"context_length_exceeded"`), true)
+}
+
+func TestTokensAreLogged(t *testing.T) {
+	for _, c := range []struct {
+		usage           string
+		in, out, cached int
+	}{
+		{`{"prompt_tokens":100,"completion_tokens":5}`, 100, 5, 0},
+		{`{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":80}}`, 100, 5, 80},
+		{`{"input_tokens":100,"output_tokens":5,"input_tokens_details":{"cached_tokens":60}}`, 100, 5, 60},
+		{`{"prompt_tokens":100,"completion_tokens":5,"prompt_cache_hit_tokens":40}`, 100, 5, 40},
+	} {
+		var got tokens
+		parseUsage([]byte(`{"usage":`+c.usage+`}`), &got)
+		want(t, c.usage, got, tokens{c.in, c.out, c.cached})
+	}
+
+	usage := `"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":80}}`
+	f := setup(t, func(w http.ResponseWriter, _ *http.Request, _ string, n int) {
+		w.Header().Set("X-UL-Tier", "free")
+		if n == 1 {
+			io.WriteString(w, `{"choices":[],`+usage+`}`)
+			return
+		}
+		io.WriteString(w, "data: {\"choices\":[],"+usage+"}\n\ndata: [DONE]\n\n")
+	})
+	f.chat("a")
+	f.chat("a", `,"stream":true`)
+	log := f.records()
+	want(t, "requests", len(log), 2)
+	for _, r := range log {
+		want(t, "logged", []int{r.TokensIn, r.TokensOut, r.TokensCached}, []int{100, 5, 80})
+	}
+}

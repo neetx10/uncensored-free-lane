@@ -482,7 +482,8 @@ func (rt *Router) giveUp(w http.ResponseWriter, c *call, last *failure) {
 		last = &failure{status: http.StatusServiceUnavailable, code: "out_of_time"}
 	}
 	c.rec.Status, c.rec.Outcome = last.status, last.code
-	if c.exact && last.body != nil {
+	// A caller shortens its conversation on this error, so it must arrive as it is.
+	if (c.exact || last.code == "context_length_exceeded") && last.body != nil {
 		writeHeaders(w, last.header, c.rec.Model, last.status)
 		w.Write(last.body)
 		return
@@ -684,7 +685,7 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 		if t.in+t.out > 0 {
 			spent = t.in + t.out*provider.outputCost
 		}
-		c.rec.TokensIn, c.rec.TokensOut = t.in, t.out
+		c.rec.TokensIn, c.rec.TokensOut, c.rec.TokensCached = t.in, t.out, t.cached
 		note(resp.StatusCode, "ok")
 		c.rec.Status, c.rec.Outcome = resp.StatusCode, "ok"
 		succeed()
@@ -710,7 +711,7 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 	var idled atomic.Bool
 	broken := copyStream(w, br, first, &s, func() { idled.Store(true); cancel() })
 	broken = broken && (r.Context().Err() == nil || idled.Load())
-	c.rec.TokensIn, c.rec.TokensOut = s.tokens.in, s.tokens.out
+	c.rec.TokensIn, c.rec.TokensOut, c.rec.TokensCached = s.tokens.in, s.tokens.out, s.tokens.cached
 	if s.tokens.in+s.tokens.out > 0 {
 		spent = s.tokens.in + s.tokens.out*provider.outputCost
 	}
@@ -738,6 +739,23 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 	return answered, nil
 }
 
+// noRoomierThan lists the models whose context is no larger than the given one's.
+func (rt *Router) noRoomierThan(model string) (ids []string) {
+	free, _ := rt.catalog.Free()
+	limit := 0
+	for _, m := range free {
+		if m.ID == model {
+			limit = m.Free.MaxContext
+		}
+	}
+	for _, m := range free {
+		if m.Free.MaxContext <= limit {
+			ids = append(ids, m.ID)
+		}
+	}
+	return ids
+}
+
 // refused handles an error status from the provider.
 func (rt *Router) refused(w http.ResponseWriter, c *call, lane string, provider *Provider, siblings []string, resp *http.Response,
 	note func(int, string), fail func(int, string, time.Duration, *failure) (verdict, *failure)) (verdict, *failure) {
@@ -757,6 +775,13 @@ func (rt *Router) refused(w http.ResponseWriter, c *call, lane string, provider 
 
 	model, keyID, _ := strings.Cut(lane, laneSep)
 	switch status := resp.StatusCode; {
+	case code == "context_length_exceeded" && !c.exact:
+		// Our size estimate was too low for this model. One with more room may
+		// take it; if none does, the caller gets this answer and can shorten.
+		rt.health.Abandon(model)
+		note(status, code)
+		f.drop = rt.noRoomierThan(model)
+		return skip, f
 	case provider.dailyTokens > 0 && (code == "free_quota_exhausted" || status == http.StatusPaymentRequired):
 		rt.health.Abandon(model)
 		rt.quota.Exhaust(provider, scoped(provider.ID, keyID))

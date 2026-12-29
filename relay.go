@@ -16,7 +16,8 @@ const (
 	idleTimeout  = 75 * time.Second // the provider sends keep-alives every 15s
 )
 
-type tokens struct{ in, out int }
+// tokens counts a reply. cached is the part of in that the provider had cached.
+type tokens struct{ in, out, cached int }
 
 // parseUsage reads the last "usage" object in b.
 func parseUsage(b []byte, t *tokens) {
@@ -24,14 +25,23 @@ func parseUsage(b []byte, t *tokens) {
 	if i < 0 {
 		return
 	}
+	type details struct {
+		Cached int `json:"cached_tokens"`
+	}
+	// Providers name these differently: chat completions, responses and others.
 	var u struct {
-		Prompt     int `json:"prompt_tokens"`
-		Completion int `json:"completion_tokens"`
-		Input      int `json:"input_tokens"`
-		Output     int `json:"output_tokens"`
+		Prompt        int     `json:"prompt_tokens"`
+		Completion    int     `json:"completion_tokens"`
+		Input         int     `json:"input_tokens"`
+		Output        int     `json:"output_tokens"`
+		PromptDetails details `json:"prompt_tokens_details"`
+		InputDetails  details `json:"input_tokens_details"`
+		Cached        int     `json:"cached_tokens"`
+		CacheHit      int     `json:"prompt_cache_hit_tokens"`
 	}
 	if json.NewDecoder(bytes.NewReader(b[i+len(`"usage":`):])).Decode(&u) == nil && u.Prompt+u.Completion+u.Input+u.Output > 0 {
 		t.in, t.out = max(u.Prompt, u.Input), max(u.Completion, u.Output)
+		t.cached = max(u.PromptDetails.Cached, u.InputDetails.Cached, u.Cached, u.CacheHit)
 	}
 }
 
