@@ -648,3 +648,28 @@ func TestAudioIsRefused(t *testing.T) {
 		`"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"input_audio":{"type":"string"}}}}}]}`)
 	want(t, "words about audio", resp.StatusCode, 200)
 }
+
+// A small model saying "too long" while a bigger one is only failing for now
+// must not make the caller cut its conversation down.
+func TestBusyBiggerModelIsNotTooLong(t *testing.T) {
+	f := setup(t, func(w http.ResponseWriter, _ *http.Request, m string, _ int) {
+		if m == "a" { // the model with the most room
+			fail(w, 503, "free_tier_busy", "")
+			return
+		}
+		fail(w, 400, "context_length_exceeded", "")
+	})
+	f.rt.store.Update(func(st *State) error { st.Order = []string{"a", "b", "c"}; return nil })
+
+	resp, body := f.chat("auto-free")
+	want(t, "status", resp.StatusCode, 503)
+	want(t, "both were asked", f.sent(), "a:free,b:free")
+	want(t, "code", strings.Contains(body, `"code":"larger_model_busy"`), true)
+	want(t, "nothing to shorten for", strings.Contains(body, "context"), false)
+	want(t, "says when to retry", resp.Header.Get("Retry-After") != "", true)
+	want(t, "logged", f.records()[0].Outcome, "larger_model_busy")
+
+	resp, body = f.chat("b")
+	want(t, "an exact model keeps its own answer", resp.StatusCode, 400)
+	want(t, "exact code", strings.Contains(body, `"code":"context_length_exceeded"`), true)
+}

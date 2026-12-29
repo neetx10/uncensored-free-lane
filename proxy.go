@@ -355,6 +355,7 @@ func (rt *Router) forward(w http.ResponseWriter, r *http.Request, agent string, 
 		sticky = rt.health.Sticky(req.Conversation)
 	}
 	queueUntil := started.Add(rt.cfg.QueueTimeout)
+	offered := slices.Clone(candidates) // candidates shrinks as models fail
 	var last *failure
 	requeues := 0
 	badKeys := map[string]bool{} // rotating keys that failed for this request
@@ -430,7 +431,22 @@ func (rt *Router) forward(w http.ResponseWriter, r *http.Request, agent string, 
 			}
 		}
 	}
+	// "Too long" makes a caller cut its conversation down. That is only right if
+	// no model with more room is left; one that was merely busy may yet take it.
+	if !c.exact && last != nil && last.code == "context_length_exceeded" && rt.roomierThan(c.rec.Model, offered) {
+		setRetryAfter(w, defaultPause)
+		c.rec.Status, c.rec.Outcome = http.StatusServiceUnavailable, "larger_model_busy"
+		writeError(w, c.rec.Status, c.rec.Outcome, "The models with room for this request are busy. Try again shortly.")
+		return
+	}
 	rt.giveUp(w, c, last)
+}
+
+// roomierThan reports whether any of the models has a larger context than the
+// given one.
+func (rt *Router) roomierThan(model string, models []string) bool {
+	small := rt.noRoomierThan(model)
+	return slices.ContainsFunc(models, func(id string) bool { return !slices.Contains(small, id) })
 }
 
 // whyUnavailable explains why there is no model to use.
