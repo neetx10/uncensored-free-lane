@@ -101,7 +101,7 @@ Reset a forgotten password with `docker compose run --rm freelane user NAME ROLE
 | `SHARED_LIMIT` | `true` | All UncensoredLabs models share 10 a minute and 2 at once. It does not say whether limits are per account or per model |
 | `INFERWAY_DAILY_TOKENS` | `1400000` | Daily count, with output weighted 6 times |
 | `UNCENSOREDLABS_BASE_URL`, `INFERWAY_BASE_URL` | the public APIs | For testing |
-| `TRUST_PROXY` | `false` | Read the client address from Cloudflare |
+| `TRUST_PROXY` | `false` | Behind Cloudflare: read the client address from it, and redirect its plain-HTTP visitors to HTTPS |
 
 ## Limits
 

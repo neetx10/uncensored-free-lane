@@ -194,3 +194,33 @@ func TestDashboardFiles(t *testing.T) {
 		want(t, p+" policy", strings.HasPrefix(resp.Header.Get("Content-Security-Policy"), "default-src 'self'"), true)
 	}
 }
+
+func TestPlainHTTPThroughCloudflareIsRedirected(t *testing.T) {
+	direct := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	for _, trust := range []bool{true, false} {
+		f := setup(t, always, func(c *Config) { c.TrustProxy = trust })
+		get := func(method, path, visitor string) *http.Response {
+			req, _ := http.NewRequest(method, f.url+path, nil)
+			req.Host = "router.example"
+			if visitor != "" {
+				req.Header.Set("Cf-Visitor", visitor)
+			}
+			resp, err := direct.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			return resp
+		}
+		plain := get("GET", "/admin/api/setup?x=1", `{"scheme":"http"}`)
+		if !trust {
+			want(t, "no proxy, no redirect", plain.StatusCode, 200)
+			continue
+		}
+		want(t, "redirected", plain.StatusCode, 308)
+		want(t, "to", plain.Header.Get("Location"), "https://router.example/admin/api/setup?x=1")
+		want(t, "API too", get("POST", "/v1/chat/completions", `{"scheme":"http"}`).StatusCode, 308)
+		want(t, "over HTTPS", get("GET", "/health", `{"scheme":"https"}`).StatusCode, 200)
+		want(t, "over the private network", get("GET", "/health", "").StatusCode, 200)
+	}
+}

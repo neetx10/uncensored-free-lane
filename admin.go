@@ -165,7 +165,23 @@ func (rt *Router) Handler() http.Handler {
 		h.Set("Cache-Control", "no-cache")
 		files.ServeHTTP(w, r)
 	})
-	return mux
+	return rt.httpsOnly(mux)
+}
+
+// httpsOnly sends visitors who reached Cloudflare over plain HTTP to HTTPS.
+// Requests that come straight to the router, such as over a private network,
+// carry no such header and are left alone.
+func (rt *Router) httpsOnly(next http.Handler) http.Handler {
+	if !rt.cfg.TrustProxy {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Cf-Visitor"), `"scheme":"http"`) {
+			http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusPermanentRedirect)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (rt *Router) healthCheck(w http.ResponseWriter, _ *http.Request) {
