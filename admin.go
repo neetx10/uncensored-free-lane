@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
@@ -16,6 +19,25 @@ import (
 
 //go:embed web
 var webFiles embed.FS
+
+// versionedPage returns the dashboard page with a hash of its script and style
+// sheet in their URLs. Caches in front of the router, such as Cloudflare's, keep
+// those files for hours whatever we ask; a new URL after an update gets past them.
+func versionedPage(web fs.FS) []byte {
+	page, err := fs.ReadFile(web, "index.html")
+	if err != nil {
+		panic(err)
+	}
+	for _, name := range []string{"app.js", "style.css"} {
+		b, err := fs.ReadFile(web, name)
+		if err != nil {
+			panic(err)
+		}
+		sum := sha256.Sum256(b)
+		page = bytes.Replace(page, []byte(`"`+name+`"`), fmt.Appendf(nil, `"%s?v=%x"`, name, sum[:6]), 1)
+	}
+	return page
+}
 
 const (
 	sessionCookie = "freelane_session"
@@ -152,7 +174,7 @@ func (rt *Router) Handler() http.Handler {
 	if err != nil {
 		panic(err)
 	}
-	files := http.FileServerFS(web)
+	files, page := http.FileServerFS(web), versionedPage(web)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			writeError(w, http.StatusNotFound, "not_found", "Endpoint is not supported by this router.")
@@ -163,6 +185,10 @@ func (rt *Router) Handler() http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Cache-Control", "no-cache")
+		if r.URL.Path == "/" {
+			http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(page))
+			return
+		}
 		files.ServeHTTP(w, r)
 	})
 	return rt.httpsOnly(mux)

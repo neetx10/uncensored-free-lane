@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
@@ -193,6 +194,17 @@ func TestDashboardFiles(t *testing.T) {
 		resp, _ := f.do("GET", p, "")
 		want(t, p, resp.StatusCode, 200)
 		want(t, p+" policy", strings.HasPrefix(resp.Header.Get("Content-Security-Policy"), "default-src 'self'"), true)
+	}
+
+	// The page names its files by their content, so an update changes their URLs.
+	_, page := f.do("GET", "/", "")
+	for _, name := range []string{"app.js", "style.css"} {
+		_, body := f.do("GET", "/"+name, "")
+		url := fmt.Sprintf("%s?v=%x", name, sha256.Sum256([]byte(body)))
+		url = url[:len(name)+len("?v=")+12]
+		want(t, "page asks for "+url, strings.Contains(page, `"`+url+`"`), true)
+		resp, _ := f.do("GET", "/"+url, "")
+		want(t, url, resp.StatusCode, 200)
 	}
 }
 
