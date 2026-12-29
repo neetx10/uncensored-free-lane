@@ -1,0 +1,8 @@
+*
+!go.mod
+!go.sum
+!*.go
+!web
+!LICENSE
+!THIRD_PARTY_NOTICES
+*_test.go

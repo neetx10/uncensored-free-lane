@@ -1,0 +1,30 @@
+services:
+  freelane:
+    build: .
+    image: ${FREELANE_IMAGE:-freelane:local}
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:8787:8787" # this machine only, unless BIND_ADDR is set
+    volumes:
+      - data:/data
+    mem_limit: 128m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "2" }
+
+  # Optional: docker compose --profile tunnel up -d
+  cloudflared:
+    profiles: [tunnel]
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on: [freelane]
+
+volumes:
+  data:

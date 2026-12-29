@@ -1,0 +1,125 @@
+# uncensored-free-lane
+
+**freelane** (the program's name) is a small OpenAI-compatible router for free uncensored and abliterated models, built for running a few AI agents. This is an independent project, not affiliated with or endorsed by the providers.
+
+| Provider | Free models | Free limit |
+|---|---|---|
+| [UncensoredLabs](https://uncensoredlabs.dev) | found automatically | about 10 requests a minute, 2 at once |
+| [Inferway](https://inferway.ai) | `qwen/qwen4-35b-a3b-uncensored` | 1.5M "token-equivalents" a day |
+
+Add one provider or both. When UncensoredLabs is at its limit, `auto-free` uses Inferway.
+
+## One key per provider, or all in turn
+
+By default each provider uses **one active key**. The others are spares, and switching keeps the same limits.
+
+You can turn on **rotation** for a provider under *Provider keys*. Requests then take its keys one after another, each with its own limits and daily count. A key that is told it has sent too much rests for at least 90 seconds, then 3 and 10 minutes if it keeps happening, while the others carry on. Being told it has too many *at once* is different: the key is not rested, it just waits for one of its requests to finish, and the lower limit is remembered for a minute. A provider can hold up to 20 keys.
+
+**Read this first.** Both providers forbid using several free accounts to get past their limits ([UncensoredLabs](https://uncensoredlabs.dev/terms), [Inferway](https://inferway.ai/aup)). Doing so can get all of those accounts banned. Rotation is off unless you turn it on, and you are responsible for how you use it. Free allowances are for your own use; do not share or resell them.
+
+## Spending
+
+- **UncensoredLabs:** only `:free` models are requested, and the provider is stopped if a reply is not marked free.
+- **Inferway: check this yourself.** Its replies do not say whether they were free, and an account with money is charged once the free amount is used. Use an account that has never added funds, or create the key with the spend limit **"Free quota and token packs only"** and hold no token pack. freelane also stops at its own daily count, which is an estimate.
+
+## What it does
+
+- Checks the providers' model lists every 5 minutes. UncensoredLabs says which models are free; Inferway does not, so its one is named in the code.
+- `auto-free` uses any free model; you can also ask for one by ID.
+- Tries another model when one fails, and rests a failing model (30 s, 1, 2, then 5 minutes).
+- Keeps a conversation on one model unless it fails.
+- Queues requests to the free limits, with agents taking turns.
+- Pauses an agent that loops: 6 identical answered requests in 5 minutes, or over its hourly limit.
+- Dashboard with admin, operator and viewer roles. Prompts and replies are never saved.
+
+## Start
+
+1. Create the settings file and a master key:
+   ```sh
+   cp .env.example .env
+   docker compose run --rm --no-deps freelane genkey
+   ```
+   Put the printed key in `.env` as `FREELANE_MASTER_KEY`, and keep a copy elsewhere.
+2. Start it and read the one-time setup code from the log:
+   ```sh
+   docker compose up -d --build
+   docker compose logs freelane
+   ```
+3. Open <http://localhost:8787>, enter the code and create the admin account. You are then shown your **unified API key**, once. It works with every free model. Then add a provider API key.
+4. Point your clients at `http://localhost:8787/v1` with the unified key. For fair turns between agents, and to pause one without the others, create a key per agent in the dashboard.
+
+To run the published image instead of building, set `FREELANE_IMAGE=ghcr.io/neetx10/uncensored-free-lane:latest` in `.env`, then `docker compose pull freelane && docker compose up -d --no-build`.
+
+The code works only while there is no user, and a restart makes a new one. You can also create the admin from the command line, which prints the unified key too: `docker compose run --rm freelane user admin`.
+
+Without Docker: `go build -o freelane`, set `FREELANE_MASTER_KEY`, run `./freelane`.
+
+## Connect a client
+
+Use any OpenAI-compatible client with:
+
+| Setting | Value |
+|---|---|
+| Base URL | `http://localhost:8787/v1` |
+| API key | your unified or agent key |
+| Model | `auto-free`, or an ID from `/v1/models` |
+
+Supported: `/v1/chat/completions`, `/v1/responses`, `/v1/models`. All keys share the provider accounts' limits.
+
+## Cloudflare Tunnel
+
+1. Create a tunnel in Cloudflare that points to `http://freelane:8787`.
+2. Put its token in `.env` as `TUNNEL_TOKEN`, and set `TRUST_PROXY=true`.
+3. `docker compose --profile tunnel up -d`
+
+The dashboard and API share one address, so use strong passwords. Adding [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/applications/) in front of the dashboard paths (`/` and `/admin`) is worth doing.
+
+## Roles
+
+| Can do | Admin | Operator | Viewer |
+|---|---|---|---|
+| View logs, usage and model status | yes | yes | yes |
+| Create, pause, resume and remove agent keys; reset cooldowns | yes | yes | no |
+| Manage provider keys, users, models; see the audit log | yes | no | no |
+
+Reset a forgotten password with `docker compose run --rm freelane user NAME ROLE`.
+
+## Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FREELANE_MASTER_KEY` or `_FILE` | required | 32 bytes, hex or base64 |
+| `BIND_ADDR` | `127.0.0.1` | Docker Compose only: the address to publish on, for example a Tailscale IP |
+| `LISTEN_ADDR` | `127.0.0.1:8787` | `0.0.0.0:8787` in Docker |
+| `DATA_DIR` | `data` | `/data` in Docker |
+| `QUEUE_TIMEOUT` | `30s` | Longest wait for a free slot |
+| `QUEUE_MAX` | `20` | Most requests waiting |
+| `FIRST_REPLY_TIMEOUT` | `40s` | Streaming: longest wait for a model to start |
+| `NONSTREAM_TIMEOUT` | `60s` | Non-streaming: longest wait for a whole reply |
+| `REQUEST_BUDGET` | `80s` | No new attempts after this |
+| `HOURLY_LIMIT` | `300` | Default requests per agent per hour |
+| `SHARED_LIMIT` | `true` | All UncensoredLabs models share 10 a minute and 2 at once. It does not say whether limits are per account or per model |
+| `INFERWAY_DAILY_TOKENS` | `1400000` | Daily count, with output weighted 6 times |
+| `UNCENSOREDLABS_BASE_URL`, `INFERWAY_BASE_URL` | the public APIs | For testing |
+| `TRUST_PROXY` | `false` | Read the client address from Cloudflare |
+
+## Limits
+
+- Request bodies up to 10 MB, 40 MB held at once.
+- Logs are kept 7 days or 20 MB; daily usage totals for a year.
+- A reply that has started streaming cannot move to another model.
+- Run one copy only: rate limits are tracked in memory.
+- Both free tiers can change or end at any time.
+
+## Safety
+
+Abliterated models have had their refusals removed, so they may follow harmful instructions hidden in web pages or files. Sandbox agents that can run commands, and require approval for risky actions. This router cannot protect against that.
+
+## Development
+
+```sh
+go test -race ./...
+git config core.hooksPath .githooks   # blocks committing secrets
+```
+
+MIT licensed. Licences of the included libraries are in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

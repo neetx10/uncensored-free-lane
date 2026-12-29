@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>freelane</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23338ced' stroke-width='3' stroke-linecap='round'%3E%3Cpath d='M4 6h16M7 12h13M10 18h10'/%3E%3C/svg%3E">
+<div id="login" hidden>
+  <div class="road" aria-hidden="true"><i></i><i></i><i></i></div>
+  <form id="loginForm" class="panel">
+    <h1 class="brand"><span class="logo" aria-hidden="true"><i></i><i></i><i></i></span>freelane</h1>
+    <p class="muted">Free uncensored models, one lane each.</p>
+    <label>User name <input name="user" autocomplete="username" required></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="primary">Sign in</button>
+    <p class="error" id="loginError" role="alert"></p>
+  </form>
+  <form id="setupForm" class="panel" hidden>
+    <h1 class="brand"><span class="logo" aria-hidden="true"><i></i><i></i><i></i></span>freelane</h1>
+    <p><b>First-time setup.</b> <span class="muted">Create the admin account. The one-time code is in the router's log:</span></p>
+    <code>docker compose logs freelane</code>
+    <label>Setup code <input name="code" placeholder="XXXX-XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" required></label>
+    <label>User name <input name="user" value="admin" autocomplete="username" required maxlength="32"></label>
+    <label>Password (12 or more characters) <input name="password" type="password" autocomplete="new-password" required minlength="12"></label>
+    <label>Repeat password <input name="again" type="password" autocomplete="new-password" required></label>
+    <button class="primary">Create admin</button>
+    <p class="error" id="setupError" role="alert"></p>
+  </form>
+</div>
+<div id="app" hidden>
+  <aside>
+    <div class="brand"><span class="logo" aria-hidden="true"><i></i><i></i><i></i></span>freelane</div>
+    <nav id="tabs"></nav>
+    <div class="me">
+      <span id="who"></span>
+      <button id="logout" type="button">Sign out</button>
+    </div>
+  </aside>
+  <main>
+    <h1 id="title"></h1>
+    <p class="error" id="error" role="alert"></p>
+    <div id="view"></div>
+  </main>
+</div>
+<div id="tip" role="tooltip" hidden></div>
+<script src="app.js"></script>
+</html>

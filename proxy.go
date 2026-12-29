@@ -1,0 +1,874 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	autoModel    = "auto-free"
+	chatPath     = "/chat/completions"
+	respPath     = "/responses"
+	maxRequeues  = 2
+	defaultPause = 15 * time.Second
+	minAttempt   = 5 * time.Second // not worth starting another with less
+	rateWindow   = 61 * time.Second
+	badKeyRest   = 5 * time.Minute // a rotating key the provider rejected
+)
+
+// The order auto-free tries models in until an admin changes it.
+var defaultOrder = []string{
+	"qwen4-35b-a3b-abliterated", "muse-glimmer-1.5-abliterated", "mistral-5-nano-abliterated",
+	"qwen/qwen4-35b-a3b-uncensored",
+}
+
+type Config struct {
+	QueueTimeout   time.Duration // longest wait for a slot
+	FirstReply     time.Duration // streaming: longest wait for the first event
+	NonStreamLimit time.Duration // non-streaming: longest wait for the whole reply
+	Budget         time.Duration // longest time before any reply, across attempts
+	QueueMax       int
+	SharedLimit    bool // hold UncensoredLabs models to one account budget
+
+	UncensoredLabsURL, InferwayURL string
+	InferwayDailyTokens            int
+	HourlyLimit                    int
+	TrustProxy                     bool
+	MaxBody, MaxHeld               int64
+}
+
+func DefaultConfig() Config {
+	return Config{
+		QueueTimeout: 30 * time.Second, FirstReply: 40 * time.Second, NonStreamLimit: 60 * time.Second,
+		Budget: 80 * time.Second, QueueMax: 20, SharedLimit: true, HourlyLimit: 300,
+		UncensoredLabsURL: "https://uncensoredlabs.dev/v1", InferwayURL: "https://api.inferway.ai/v1",
+		InferwayDailyTokens: inferwayDailyTokens,
+		MaxBody:             10 << 20, MaxHeld: 40 << 20,
+	}
+}
+
+type Router struct {
+	cfg      Config
+	store    *Store
+	vault    *Vault
+	catalog  *Catalog
+	quota    *Quota
+	limiter  *Limiter
+	health   *Health
+	guard    *Guard
+	usage    *Usage
+	requests *Log
+	audit    *Log
+	sessions *Sessions
+	setup    setupGate
+	held     atomic.Int64 // bytes of request bodies in memory
+}
+
+// models returns the free models an agent may use, in the admin's order.
+func (rt *Router) models(st *State) []Model {
+	return slices.DeleteFunc(rt.ordered(st), func(m Model) bool {
+		return st.Disabled[m.ID] || len(keysFor(st, m.Provider)) == 0 || st.SpendStop[m.Provider] != ""
+	})
+}
+
+// ordered returns every free model in the admin's order.
+func (rt *Router) ordered(st *State) []Model {
+	free, _ := rt.catalog.Free()
+	order := st.Order
+	if len(order) == 0 {
+		order = defaultOrder
+	}
+	rank := func(m Model) int {
+		if i := slices.Index(order, m.ID); i >= 0 {
+			return i
+		}
+		return len(order) // new models go last
+	}
+	slices.SortStableFunc(free, func(a, b Model) int { return rank(a) - rank(b) })
+	return free
+}
+
+// Refresh reloads the model list and records what changed.
+func (rt *Router) Refresh(ctx context.Context) error {
+	added, removed, err := rt.catalog.Refresh(ctx) // err: some list failed
+	for _, p := range rt.catalog.list {
+		if p.ID != uncensoredLabs || rt.cfg.SharedLimit {
+			rt.limiter.SetAccount(p.ID, p.rpm, p.conc)
+		}
+	}
+	free, _ := rt.catalog.Free()
+	for _, m := range free {
+		rt.limiter.SetLimits(m.ID, m.Provider, m.Free.RPM, m.Free.Concurrency)
+	}
+	for _, m := range added {
+		rt.audit.Write(Audit{time.Now(), "system", "free model added", m})
+	}
+	for _, m := range removed {
+		rt.audit.Write(Audit{time.Now(), "system", "free model removed", m})
+	}
+	return err
+}
+
+type agentKey struct{}
+
+// agentAuth identifies the agent by its router key.
+func (rt *Router) agentAuth(next func(http.ResponseWriter, *http.Request, string, *State)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		st, err := rt.store.View()
+		if err != nil {
+			slog.Error("cannot read state", "err", err)
+			writeError(w, http.StatusInternalServerError, "state_unavailable", "The router's data could not be read.")
+			return
+		}
+		if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && token != "" {
+			hash := hashToken(token)
+			for name, a := range st.Agents {
+				if a.KeyHash == hash {
+					next(w, r, name, st)
+					return
+				}
+			}
+		}
+		writeError(w, http.StatusUnauthorized, "invalid_api_key", "Missing or invalid router key.")
+	}
+}
+
+func modelJSON(m Model) map[string]any {
+	return map[string]any{
+		"id": publicID(m), "object": "model", "owned_by": m.OwnedBy, "name": m.Name,
+		"context_length": m.Free.MaxContext, "max_output_tokens": m.Free.MaxOutput, "capabilities": m.Capabilities,
+	}
+}
+
+// publicID is the model name agents see.
+func publicID(m Model) string {
+	if m.Provider == uncensoredLabs {
+		return m.ID + ":free"
+	}
+	return m.ID
+}
+
+// autoJSON advertises the smallest limits, so a conversation still fits after
+// switching models.
+func autoJSON(models []Model) map[string]any {
+	context, output := models[0].Free.MaxContext, models[0].Free.MaxOutput
+	for _, m := range models {
+		context, output = min(context, m.Free.MaxContext), min(output, m.Free.MaxOutput)
+	}
+	return map[string]any{"id": autoModel, "object": "model", "owned_by": "freelane", "name": "Any free model",
+		"context_length": context, "max_output_tokens": output}
+}
+
+func (rt *Router) listModels(w http.ResponseWriter, _ *http.Request, _ string, st *State) {
+	data := []any{}
+	models := rt.models(st)
+	if len(models) > 0 {
+		data = append(data, autoJSON(models))
+	}
+	for _, m := range models {
+		data = append(data, modelJSON(m))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
+}
+
+func (rt *Router) getModel(w http.ResponseWriter, r *http.Request, _ string, st *State) {
+	id := r.PathValue("id")
+	models := rt.models(st)
+	if id == autoModel && len(models) > 0 {
+		writeJSON(w, http.StatusOK, autoJSON(models))
+		return
+	}
+	for _, m := range models {
+		if m.ID == strings.TrimSuffix(id, ":free") {
+			writeJSON(w, http.StatusOK, modelJSON(m))
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, "model_not_free", "That model is not available on the free tier.")
+}
+
+func (rt *Router) pause(agent, reason string) {
+	err := rt.store.Update(func(st *State) error {
+		a, ok := st.Agents[agent]
+		if !ok {
+			return errors.New("agent removed")
+		}
+		a.Paused = reason
+		st.Agents[agent] = a
+		return nil
+	})
+	if err != nil {
+		slog.Error("cannot pause agent", "agent", agent, "err", err)
+		return
+	}
+	rt.audit.Write(Audit{time.Now(), "system", "agent paused: " + reason, agent})
+}
+
+func writePaused(w http.ResponseWriter, reason string) {
+	writeError(w, http.StatusForbidden, "agent_paused", "This agent is paused ("+reason+"). Resume it in the dashboard.")
+}
+
+// readBody reads the request within the memory budget. The caller must call
+// done when the body is no longer held.
+func (rt *Router) readBody(w http.ResponseWriter, r *http.Request) (raw []byte, done func(), ok bool) {
+	size := r.ContentLength
+	if size < 0 {
+		size = rt.cfg.MaxBody
+	}
+	if size > rt.cfg.MaxBody {
+		writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "The request body is too large.")
+		return nil, nil, false
+	}
+	if rt.held.Add(size) > rt.cfg.MaxHeld {
+		rt.held.Add(-size)
+		setRetryAfter(w, 5*time.Second)
+		writeError(w, http.StatusTooManyRequests, "router_busy", "Too much request data is waiting. Try again shortly.")
+		return nil, nil, false
+	}
+	done = func() { rt.held.Add(-size) }
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
+	defer rc.SetReadDeadline(time.Time{})
+	buf := bytes.NewBuffer(make([]byte, 0, min(max(r.ContentLength, 4<<10), rt.cfg.MaxBody)+bytes.MinRead))
+	if _, err := buf.ReadFrom(http.MaxBytesReader(w, r.Body, rt.cfg.MaxBody)); err != nil {
+		done()
+		writeError(w, http.StatusBadRequest, "invalid_body", "The request body could not be read.")
+		return nil, nil, false
+	}
+	return buf.Bytes(), done, true
+}
+
+// call is the state of one client request across its attempts.
+type call struct {
+	*Request
+	agent    string
+	st       *State
+	exact    bool
+	drop     func() // releases the request body
+	deadline time.Time
+	rec      Record
+}
+
+type verdict int
+
+const (
+	answered verdict = iota // the client has its reply
+	failed                  // this model failed; another may be tried
+	requeue                 // rate limited; wait and try again
+	skip                    // this model cannot serve now, through no fault of its own
+)
+
+// failure is what to tell the client if no other attempt is made.
+type failure struct {
+	status  int
+	header  http.Header
+	body    []byte
+	code    string
+	drop    []string // models not to try again for this request
+	dropKey string   // or a key not to use again for it
+}
+
+func (rt *Router) forward(w http.ResponseWriter, r *http.Request, agent string, st *State) {
+	started := time.Now()
+	a := st.Agents[agent]
+	if a.Paused != "" {
+		writePaused(w, a.Paused)
+		return
+	}
+	if len(rt.models(st)) == 0 {
+		code := "no_free_models"
+		if len(st.SpendStop) > 0 {
+			code = "spend_guard"
+		}
+		writeError(w, http.StatusServiceUnavailable, code, rt.whyUnavailable(st))
+		return
+	}
+
+	raw, done, ok := rt.readBody(w, r)
+	if !ok {
+		return
+	}
+	done = sync.OnceFunc(done)
+	defer done()
+	req, err := ParseRequest(strings.TrimPrefix(r.URL.Path, "/v1"), agent, raw)
+	raw = nil
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+
+	c := &call{Request: req, agent: agent, st: st, deadline: started.Add(rt.cfg.Budget),
+		rec: Record{Time: started, Agent: agent, Requested: req.Model}}
+	c.drop = func() { req.fields = nil; done() }
+	candidates, status, code, msg := rt.candidates(st, req)
+	if code != "" {
+		writeError(w, status, code, msg)
+		c.rec.Status, c.rec.Outcome = status, code
+		rt.record(c, started)
+		return
+	}
+	c.exact = req.Model != autoModel
+	// Drop models whose keys have no daily allowance left.
+	usable := rt.lanes(st, candidates, req, nil)
+	candidates = slices.DeleteFunc(candidates, func(m string) bool { return !hasLane(usable, m) })
+	if len(candidates) == 0 {
+		setRetryAfter(w, time.Until(time.Now().UTC().Truncate(24*time.Hour).Add(24*time.Hour)))
+		writeError(w, http.StatusTooManyRequests, "daily_allowance_used", "Today's free allowance is used up. It resets at 00:00 UTC.")
+		c.rec.Status, c.rec.Outcome = http.StatusTooManyRequests, "daily_allowance_used"
+		rt.record(c, started)
+		return
+	}
+
+	limit := a.HourlyLimit
+	if limit <= 0 {
+		limit = rt.cfg.HourlyLimit
+	}
+	if reason := rt.guard.Admit(agent, limit); reason != "" {
+		rt.pause(agent, reason)
+		writePaused(w, reason)
+		c.rec.Status, c.rec.Outcome = http.StatusForbidden, "agent_paused"
+		rt.record(c, started)
+		return
+	}
+	defer func() {
+		if len(c.rec.Attempts) == 0 {
+			rt.guard.Refund(agent)
+		}
+		rt.record(c, started)
+	}()
+
+	sticky := ""
+	if req.hasConversation {
+		sticky = rt.health.Sticky(req.Conversation)
+	}
+	queueUntil := started.Add(rt.cfg.QueueTimeout)
+	var last *failure
+	requeues := 0
+	badKeys := map[string]bool{} // rotating keys that failed for this request
+	for {
+		usable = rt.lanes(st, candidates, req, badKeys)
+		candidates = slices.DeleteFunc(candidates, func(m string) bool { return !hasLane(usable, m) })
+		if len(candidates) == 0 {
+			break
+		}
+		pool := candidates
+		if !c.exact {
+			ready, cooling := rt.health.Order(candidates, sticky)
+			if pool = ready; len(pool) == 0 {
+				pool = cooling[:1] // all cooling down: the one due back soonest
+			}
+		}
+		if len(c.rec.Attempts) > 0 {
+			// Later waits are bounded by the time left, not the first queue limit.
+			if queueUntil = c.deadline.Add(-minAttempt); time.Now().After(queueUntil) {
+				break
+			}
+		}
+		waitStart := time.Now()
+		ctx, cancel := context.WithDeadline(r.Context(), queueUntil)
+		lanes := rt.lanes(st, pool, req, badKeys)
+		lane, release, err := rt.limiter.Acquire(ctx, agent, lanes, len(c.rec.Attempts) > 0)
+		cancel()
+		c.rec.WaitMS += time.Since(waitStart).Milliseconds()
+		if err != nil {
+			if r.Context().Err() != nil {
+				c.rec.Status, c.rec.Outcome = 499, "client_left"
+				return
+			}
+			if last == nil {
+				setRetryAfter(w, rt.limiter.RetryAfter(lanes))
+				code := "queue_timeout"
+				if errors.Is(err, errQueueFull) {
+					code = "queue_full"
+				}
+				c.rec.Status, c.rec.Outcome = http.StatusTooManyRequests, code
+				writeError(w, http.StatusTooManyRequests, code, "Free-tier capacity is in use: "+err.Error()+".")
+				return
+			}
+			break
+		}
+		model, _, _ := strings.Cut(lane, laneSep)
+		result, f := rt.attempt(w, r, c, lane, release)
+		switch result {
+		case answered:
+			return
+		case requeue:
+			last = f
+			if requeues++; requeues > maxRequeues {
+				candidates = nil
+			}
+		case skip:
+			last = f
+			gone := f.drop
+			switch {
+			case f.dropKey != "": // try the model again with another key
+				badKeys[f.dropKey] = true
+			case c.exact:
+				candidates = nil
+			default:
+				candidates = slices.DeleteFunc(candidates, func(m string) bool { return slices.Contains(gone, m) })
+			}
+		case failed:
+			last = f
+			if c.exact {
+				candidates = nil
+			} else {
+				candidates = slices.DeleteFunc(candidates, func(m string) bool { return m == model })
+			}
+		}
+	}
+	rt.giveUp(w, c, last)
+}
+
+// whyUnavailable explains why there is no model to use.
+func (rt *Router) whyUnavailable(st *State) string {
+	var why []string
+	for _, p := range rt.catalog.list {
+		switch {
+		case st.SpendStop[p.ID] != "":
+			why = append(why, p.Name+" is stopped: "+st.SpendStop[p.ID])
+		case len(keysFor(st, p.ID)) == 0:
+			why = append(why, p.Name+" has no active API key")
+		default:
+			why = append(why, p.Name+" lists no usable free model")
+		}
+	}
+	return "No free models are available. " + strings.Join(why, "; ") + "."
+}
+
+// providerKey decrypts a key in rotation, or the provider's active key.
+func (rt *Router) providerKey(st *State, provider, id string) (secret, label string, err error) {
+	rotating := id != ""
+	if !rotating {
+		id = st.Active[provider]
+	}
+	i := slices.IndexFunc(st.ProviderKeys, func(k ProviderKey) bool { return k.ID == id })
+	if i < 0 {
+		return "", "", errors.New("no such key")
+	}
+	if rotating {
+		label = st.ProviderKeys[i].Label
+	}
+	secret, err = rt.vault.Open(id, st.ProviderKeys[i].Cipher)
+	return secret, label, err
+}
+
+// estimate is a request's likely cost against a daily allowance.
+func estimate(p *Provider, req *Request) int {
+	output := req.output
+	if output <= 0 || output > 4096 {
+		output = 4096
+	}
+	return req.Context + output*p.outputCost
+}
+
+// giveUp reports failure: the provider's own error for an exact model, or a
+// summary of every attempt for auto-free.
+func (rt *Router) giveUp(w http.ResponseWriter, c *call, last *failure) {
+	if last == nil {
+		last = &failure{status: http.StatusServiceUnavailable, code: "out_of_time"}
+	}
+	c.rec.Status, c.rec.Outcome = last.status, last.code
+	if c.exact && last.body != nil {
+		writeHeaders(w, last.header, c.rec.Model, last.status)
+		w.Write(last.body)
+		return
+	}
+	status, code := http.StatusServiceUnavailable, "all_models_failed"
+	if c.exact {
+		status, code = last.status, last.code
+	} else if last.status == http.StatusTooManyRequests {
+		status, code = http.StatusTooManyRequests, "free_tier_limit"
+	}
+	if v := last.header.Get("Retry-After"); v != "" {
+		w.Header().Set("Retry-After", v)
+	} else if status != http.StatusBadGateway {
+		setRetryAfter(w, defaultPause)
+	}
+	tried := []string{}
+	for _, a := range c.rec.Attempts {
+		tried = append(tried, a.Model+": "+a.Result)
+	}
+	c.rec.Status = status
+	if last.code == "upstream_account_error" || last.code == "daily_allowance_used" {
+		status, code = last.status, last.code
+	}
+	writeError(w, status, code, "No free model answered. "+strings.Join(tried, "; "))
+}
+
+func (rt *Router) candidates(st *State, req *Request) (ids []string, status int, code, msg string) {
+	models := rt.models(st)
+	if len(models) == 0 {
+		return nil, http.StatusServiceUnavailable, "no_free_models", "No free models are available right now."
+	}
+	if req.Model != autoModel {
+		id := strings.TrimSuffix(req.Model, ":free")
+		if slices.ContainsFunc(models, func(m Model) bool { return m.ID == id }) {
+			return []string{id}, 0, "", ""
+		}
+		return nil, http.StatusBadRequest, "model_not_free", "That model is not available on the free tier. Use " + autoModel + " or a model from /v1/models."
+	}
+	largest := 0
+	for _, m := range models {
+		largest = max(largest, m.Free.MaxContext)
+		if req.Context <= m.Free.MaxContext &&
+			(!req.Tools || slices.Contains(m.Capabilities, "tools")) &&
+			(!req.Images || slices.Contains(m.Capabilities, "images")) {
+			ids = append(ids, m.ID)
+		}
+	}
+	switch {
+	case len(ids) > 0:
+		return ids, 0, "", ""
+	case req.Context > largest:
+		return nil, http.StatusBadRequest, "context_length_exceeded",
+			"This model's maximum context length is " + strconv.Itoa(largest) + " tokens. Shorten the conversation."
+	}
+	return nil, http.StatusBadRequest, "no_suitable_model", "No free model supports this request's features."
+}
+
+// attempt sends the request to one model. Nothing is written to the client
+// unless it returns answered.
+func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane string, release func()) (verdict, *failure) {
+	model, keyID, _ := strings.Cut(lane, laneSep)
+	keyLabel := ""
+	defer release()
+	rt.health.Start(model)
+	start := time.Now()
+	c.rec.Model = model
+	note := func(status int, result string) {
+		c.rec.Attempts = append(c.rec.Attempts, Attempt{Model: model, Key: keyLabel, Status: status, Result: result, MS: time.Since(start).Milliseconds()})
+	}
+	// fail records a model failure that another model might not have.
+	fail := func(status int, code string, providerWait time.Duration, f *failure) (verdict, *failure) {
+		rt.health.Failure(model, code, providerWait)
+		note(status, code)
+		slog.Warn("model failed", "model", model, "status", status, "code", code)
+		if f == nil {
+			f = &failure{status: status, code: code}
+		}
+		return failed, f
+	}
+	clientLeft := func() (verdict, *failure) {
+		rt.health.Abandon(model)
+		note(499, "client left")
+		c.rec.Status, c.rec.Outcome = 499, "client_left"
+		return answered, nil
+	}
+
+	free, _ := rt.catalog.Free()
+	i := slices.IndexFunc(free, func(m Model) bool { return m.ID == model })
+	if i < 0 {
+		rt.health.Abandon(model)
+		note(404, "no longer free")
+		return skip, &failure{status: http.StatusServiceUnavailable, code: "model_gone", drop: []string{model}}
+	}
+	maxOutput, provider := free[i].Free.MaxOutput, rt.catalog.Get(free[i].Provider)
+	// all of this provider's models, for problems with its account
+	var siblings []string
+	for _, m := range free {
+		if m.Provider == provider.ID {
+			siblings = append(siblings, m.ID)
+		}
+	}
+	key, keyLabel, err := rt.providerKey(c.st, provider.ID, keyID)
+	if err != nil {
+		slog.Error("provider key", "provider", provider.ID, "err", err)
+		rt.health.Abandon(model)
+		note(500, "key unreadable")
+		return skip, &failure{status: http.StatusInternalServerError, code: "key_unreadable", drop: siblings}
+	}
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	limit := rt.cfg.NonStreamLimit
+	if c.Stream {
+		limit = rt.cfg.FirstReply
+	}
+	var timedOut atomic.Bool
+	timer := time.AfterFunc(min(limit, time.Until(c.deadline)), func() { timedOut.Store(true); cancel() })
+	defer timer.Stop()
+
+	body, length := c.Body(model+provider.suffix, maxOutput)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, provider.base+c.Path, body)
+	if err != nil {
+		note(500, "bad request to provider")
+		return failed, &failure{status: http.StatusInternalServerError, code: "internal_error"}
+	}
+	req.ContentLength = length
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+
+	// Free requests are not charged, so trying another model is always safe.
+	transportFailure := func(err error) (verdict, *failure) {
+		switch {
+		case r.Context().Err() != nil:
+			return clientLeft()
+		case timedOut.Load():
+			return fail(http.StatusGatewayTimeout, "timeout", 0, nil)
+		}
+		slog.Warn("provider request failed", "model", model, "err", err)
+		return fail(http.StatusBadGateway, "connection_failed", 0, nil)
+	}
+	// Count the request against the daily allowance, then correct it.
+	guess := estimate(provider, c.Request)
+	settle := rt.quota.Reserve(provider, scoped(provider.ID, keyID), guess)
+	spent := guess // kept when the real number is unknown
+	defer func() { settle(spent) }()
+	resp, err := rt.catalog.client.Do(req)
+	if err != nil {
+		spent = 0
+		return transportFailure(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode/100 != 2 {
+		settle(0)
+		return rt.refused(w, c, lane, provider, siblings, resp, note, fail)
+	}
+	if provider.tierHeader != "" && resp.Header.Get(provider.tierHeader) != "free" {
+		cancel()
+		rt.health.Abandon(model)
+		reason := "a reply from " + model + " was not marked free. Check the provider account's activity."
+		if err := rt.store.Update(func(st *State) error { st.SpendStop[provider.ID] = reason; return nil }); err != nil {
+			slog.Error("cannot save spend stop", "err", err)
+		}
+		rt.audit.Write(Audit{time.Now(), "system", "spend guard stopped forwarding", model})
+		slog.Error("SPEND GUARD: " + reason)
+		note(resp.StatusCode, "not marked free")
+		c.rec.Status, c.rec.Outcome = http.StatusServiceUnavailable, "spend_guard"
+		writeError(w, http.StatusServiceUnavailable, "spend_guard", "Forwarding to "+provider.Name+" is stopped: "+reason)
+		return answered, nil
+	}
+
+	succeed := func() {
+		rt.limiter.Recovered(lane)
+		rt.health.Success(model)
+		if c.hasConversation && !c.exact {
+			rt.health.Stick(c.Conversation, model)
+		}
+		if reason := rt.guard.Answered(c.agent, c.Hash); reason != "" {
+			rt.pause(c.agent, reason)
+		}
+	}
+
+	if !c.Stream {
+		// Holding the whole reply lets a cut-off one be retried.
+		reply, err := io.ReadAll(io.LimitReader(resp.Body, maxReply+1))
+		if err != nil {
+			return transportFailure(err)
+		}
+		if len(reply) > maxReply || !json.Valid(reply) {
+			return fail(http.StatusBadGateway, "invalid_reply", 0, nil)
+		}
+		if code := replyError(reply); code != "" {
+			spent = 0
+			return fail(http.StatusBadGateway, code, 0, nil)
+		}
+		timer.Stop()
+		var t tokens
+		parseUsage(reply, &t)
+		if t.in+t.out > 0 {
+			spent = t.in + t.out*provider.outputCost
+		}
+		c.rec.TokensIn, c.rec.TokensOut = t.in, t.out
+		note(resp.StatusCode, "ok")
+		c.rec.Status, c.rec.Outcome = resp.StatusCode, "ok"
+		succeed()
+		writeHeaders(w, resp.Header, model, resp.StatusCode)
+		w.Write(reply)
+		return answered, nil
+	}
+
+	br := bufio.NewReaderSize(resp.Body, 4<<10)
+	first, err := firstData(br)
+	if err != nil {
+		if r.Context().Err() != nil || timedOut.Load() {
+			return transportFailure(err)
+		}
+		return fail(http.StatusBadGateway, "stream_failed", 0, nil)
+	}
+	if !timer.Stop() {
+		return fail(http.StatusGatewayTimeout, "timeout", 0, nil)
+	}
+	writeHeaders(w, resp.Header, model, resp.StatusCode)
+	c.drop() // no retry is possible now, so free the request body while streaming
+	var s sniffer
+	var idled atomic.Bool
+	broken := copyStream(w, br, first, &s, func() { idled.Store(true); cancel() })
+	broken = broken && (r.Context().Err() == nil || idled.Load())
+	c.rec.TokensIn, c.rec.TokensOut = s.tokens.in, s.tokens.out
+	if s.tokens.in+s.tokens.out > 0 {
+		spent = s.tokens.in + s.tokens.out*provider.outputCost
+	}
+	c.rec.Status = resp.StatusCode
+	switch {
+	case broken || s.failure != "":
+		// Too late to switch models; the next request will avoid this one.
+		reason := cmpOr(s.failure, "stream_cut_off")
+		rt.health.Failure(model, reason, 0)
+		note(resp.StatusCode, reason)
+		c.rec.Status, c.rec.Outcome = http.StatusBadGateway, reason
+	case r.Context().Err() != nil:
+		rt.health.Abandon(model)
+		note(499, "client left")
+		c.rec.Outcome = "client_left"
+	default:
+		note(resp.StatusCode, "ok")
+		c.rec.Outcome = "ok"
+		succeed()
+	}
+	if broken {
+		// Break the connection so a cut-off answer cannot look complete.
+		panic(http.ErrAbortHandler)
+	}
+	return answered, nil
+}
+
+// refused handles an error status from the provider.
+func (rt *Router) refused(w http.ResponseWriter, c *call, lane string, provider *Provider, siblings []string, resp *http.Response,
+	note func(int, string), fail func(int, string, time.Duration, *failure) (verdict, *failure)) (verdict, *failure) {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	var e struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(body, &e)
+	code := cmpOr(e.Error.Code, "http_"+strconv.Itoa(resp.StatusCode))
+	if len(code) > 64 {
+		code = code[:64]
+	}
+	f := &failure{status: resp.StatusCode, header: resp.Header, body: body, code: code}
+
+	model, keyID, _ := strings.Cut(lane, laneSep)
+	switch status := resp.StatusCode; {
+	case provider.dailyTokens > 0 && (code == "free_quota_exhausted" || status == http.StatusPaymentRequired):
+		rt.health.Abandon(model)
+		rt.quota.Exhaust(provider, scoped(provider.ID, keyID))
+		note(status, "daily allowance used")
+		f.status, f.code, f.drop, f.body = http.StatusTooManyRequests, "daily_allowance_used", siblings, nil
+		f.header = nil
+		if keyID != "" {
+			f.drop, f.dropKey = nil, keyID
+		}
+		return skip, f
+	case code == "content_policy_violation":
+		rt.health.Abandon(model)
+		note(status, code)
+		c.rec.Status, c.rec.Outcome = status, code
+		writeHeaders(w, resp.Header, model, status)
+		w.Write(body)
+		return answered, nil
+	case status == http.StatusTooManyRequests:
+		rt.health.Abandon(model)
+		note(status, code)
+		busy := e.Error.Code == "free_tier_busy" // this model only
+		if keyID != "" && code == "free_tier_concurrency_limit" {
+			// Too many at once, not too many: no rest. Wait for this key's other
+			// requests if it has any, or else use a different key.
+			if rt.limiter.Full(lane) {
+				return requeue, f
+			}
+			f.dropKey = keyID
+			return skip, f
+		}
+		if keyID != "" && !busy {
+			// Rest this key and try the next one. The rest outlasts the request,
+			// so there is no point in waiting for it.
+			rt.limiter.Rest(lane, retryAfter(resp.Header))
+			f.dropKey = keyID
+			return skip, f
+		}
+		rt.limiter.Block(lane, retryAfter(resp.Header), !busy)
+		if busy && !c.exact {
+			f.drop = []string{model}
+			return skip, f
+		}
+		return requeue, f
+	case status == http.StatusUnauthorized || status == http.StatusPaymentRequired || status == http.StatusForbidden:
+		// About the provider account, not the agent's key: its other models would
+		// fail too, but another provider's may work.
+		rt.health.Abandon(model)
+		note(status, "account: "+code)
+		slog.Error("provider account rejected", "provider", provider.ID, "status", status, "code", code)
+		f.status, f.code, f.drop = http.StatusBadGateway, "upstream_account_error", siblings
+		f.header, f.body = nil, nil
+		if keyID != "" { // rest this key and carry on with the others
+			rt.limiter.Block(lane, badKeyRest, true)
+			f.drop, f.dropKey = nil, keyID
+		}
+		return skip, f
+	case status == http.StatusNotFound:
+		go func() {
+			if err := rt.Refresh(context.Background()); err != nil {
+				slog.Warn("model list refresh failed", "err", err)
+			}
+		}()
+		return fail(status, code, 0, f)
+	case status >= 500 || status == http.StatusRequestTimeout:
+		var wait time.Duration
+		if resp.Header.Get("Retry-After") != "" {
+			wait = retryAfter(resp.Header)
+		}
+		return fail(status, code, wait, f)
+	}
+	// Anything else is a problem with the request itself.
+	rt.health.Abandon(model)
+	note(resp.StatusCode, code)
+	c.rec.Status, c.rec.Outcome = resp.StatusCode, code
+	writeHeaders(w, resp.Header, model, resp.StatusCode)
+	w.Write(body)
+	return answered, nil
+}
+
+func (rt *Router) record(c *call, started time.Time) {
+	c.rec.TotalMS = time.Since(started).Milliseconds()
+	rt.requests.Write(c.rec)
+	rt.usage.Add(c.rec)
+}
+
+func retryAfter(h http.Header) time.Duration {
+	v := h.Get("Retry-After")
+	if s, err := strconv.Atoi(v); err == nil && s >= 0 {
+		return time.Duration(min(max(s, 1), 3600)) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		return min(max(time.Until(t), time.Second), time.Hour)
+	}
+	return defaultPause
+}
+
+func setRetryAfter(w http.ResponseWriter, d time.Duration) {
+	w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(d.Seconds()))))
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, code, msg string) {
+	typ := "invalid_request_error"
+	if status == http.StatusTooManyRequests {
+		typ = "rate_limit_error"
+	} else if status >= 500 {
+		typ = "server_error"
+	}
+	writeJSON(w, status, map[string]any{"error": map[string]any{"message": msg, "type": typ, "code": code, "param": nil}})
+}
