@@ -86,11 +86,12 @@ function tip(e, text) {
   return e;
 }
 
-function table(heads, rows) {
+// Each cell carries its column's name, for tables that stack on narrow screens.
+function table(heads, rows, cls) {
   if (!rows.length) return el("p", { class: "muted" }, "Nothing here yet.");
-  return el("div", { class: "scroll" }, el("table", null,
+  return el("div", { class: cls ? "scroll " + cls : "scroll" }, el("table", null,
     el("thead", null, el("tr", null, heads.map(h => el("th", null, h)))),
-    el("tbody", null, rows.map(r => el("tr", null, r.map(c => el("td", null, c)))))));
+    el("tbody", null, rows.map(r => el("tr", null, r.map((c, i) => el("td", { "data-label": heads[i] }, c)))))));
 }
 
 function form(fields, label, submit) {
@@ -268,7 +269,7 @@ const views = {
           el("div", { class: "stack" }, num(r.tokens_in) + " / " + num(r.tokens_out), r.tokens_cached > 0 && el("small", null, num(r.tokens_cached) + " cached")),
           el("div", { class: "stack" }, secs(r.total_ms), r.wait_ms >= 100 && el("small", null, "waited " + secs(r.wait_ms))),
         ];
-      }))),
+      }), "cards")),
     ];
   },
 

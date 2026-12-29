@@ -196,6 +196,15 @@ func TestDashboardFiles(t *testing.T) {
 		want(t, p+" policy", strings.HasPrefix(resp.Header.Get("Content-Security-Policy"), "default-src 'self'"), true)
 	}
 
+	// Search engines are told to leave every address out.
+	for _, p := range []string{"/", "/app.js", "/health", "/v1/models", "/admin/api/overview", "/missing"} {
+		resp, body := f.do("GET", p, "")
+		want(t, p+" robots", resp.Header.Get("X-Robots-Tag"), "noindex, nofollow")
+		if p == "/" {
+			want(t, "page robots", strings.Contains(body, `<meta name="robots" content="noindex, nofollow">`), true)
+		}
+	}
+
 	// The page names its files by their content, so an update changes their URLs.
 	_, page := f.do("GET", "/", "")
 	for _, name := range []string{"app.js", "style.css"} {

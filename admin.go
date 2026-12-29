@@ -191,7 +191,16 @@ func (rt *Router) Handler() http.Handler {
 		}
 		files.ServeHTTP(w, r)
 	})
-	return rt.httpsOnly(mux)
+	return noIndex(rt.httpsOnly(mux))
+}
+
+// noIndex asks search engines to leave every response out of their results. A
+// robots.txt block would not do: a crawler it keeps out never sees this.
+func noIndex(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // httpsOnly sends visitors who reached Cloudflare over plain HTTP to HTTPS.
