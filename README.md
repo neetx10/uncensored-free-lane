@@ -79,7 +79,7 @@ The dashboard and API share one address, so use strong passwords. Adding [Cloudf
 | Can do | Admin | Operator | Viewer |
 |---|---|---|---|
 | View logs, usage and model status | yes | yes | yes |
-| Create, pause, resume and remove agent keys; reset cooldowns | yes | yes | no |
+| Create, pause, resume, limit and remove agent keys; reset cooldowns | yes | yes | no |
 | Manage provider keys, users, models; see the audit log | yes | no | no |
 
 Reset a forgotten password with `docker compose run --rm freelane user NAME ROLE`.

@@ -541,6 +541,15 @@ func (rt *Router) agentRoutes(handle handleFunc) {
 		rt.guard.Forget(c.r.PathValue("name"))
 		return edit(c, "resumed agent", func(a *Agent) { a.Paused = "" })
 	})
+	handle("POST /agents/{name}/limit", Operator, func(c *adminContext) (any, error) {
+		var in struct {
+			HourlyLimit int `json:"hourly_limit"`
+		}
+		if !readInput(c.w, c.r, &in) || in.HourlyLimit < 1 || in.HourlyLimit > maxHourlyLimit {
+			return nil, bad("give a limit from 1 to " + strconv.Itoa(maxHourlyLimit) + " requests an hour")
+		}
+		return edit(c, "set hourly limit to "+strconv.Itoa(in.HourlyLimit), func(a *Agent) { a.HourlyLimit = in.HourlyLimit })
+	})
 	handle("POST /agents/{name}/rotate", Operator, func(c *adminContext) (any, error) {
 		key := newAgentKey()
 		if _, err := edit(c, "replaced key", func(a *Agent) { a.KeyHash = hashToken(key) }); err != nil {
@@ -616,6 +625,8 @@ func (rt *Router) modelRoutes(handle handleFunc) {
 
 // Provider keys can be added and removed, but never read back.
 const maxKeys = 20 // per provider
+
+const maxHourlyLimit = 100000
 
 func (rt *Router) keyRoutes(handle handleFunc) {
 	handle("GET /keys", Admin, func(c *adminContext) (any, error) {

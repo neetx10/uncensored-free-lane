@@ -105,6 +105,16 @@ function form(fields, label, submit) {
   } }, inputs, el("button", { class: "primary" }, label));
 }
 
+// Changes an agent's hourly limit; its key stays the same.
+function limitForm(a, path) {
+  const input = el("input", { name: "limit", type: "number", min: 1, max: 100000, required: true, value: a.hourly_limit, "aria-label": "Hourly limit for " + a.name });
+  return el("form", { class: "row limit", onsubmit: async ev => {
+    ev.preventDefault();
+    try { await api("POST", path + "/limit", { hourly_limit: +input.value }); input.blur(); await render(); }
+    catch (e) { fail(e); }
+  } }, el("small", null, "Hourly limit"), input, el("button", null, "Save"));
+}
+
 // The lane board: each model is a lane, each attempt a mark placed by its time.
 function laneBoard(o, rows) {
   const providers = Object.fromEntries(o.providers.map(p => [p.id, p]));
@@ -300,6 +310,7 @@ const views = {
           el("header", null, el("h3", null, a.name), a.paused ? pill("bad", "paused") : pill("good", "active")),
           a.paused && el("small", null, a.paused),
           meter("Requests in the last hour", a.last_hour, a.hourly_limit),
+          can("operator") && limitForm(a, path),
           can("operator") && el("div", { class: "row" },
             a.paused ? act("Resume", "POST", path + "/resume") : act("Pause", "POST", path + "/pause"),
             button("New key", async () => {

@@ -59,6 +59,7 @@ func TestRoles(t *testing.T) {
 		{"POST", "/agents/nobody/resume", "", Operator},
 		{"DELETE", "/agents/nobody", "", Operator},
 		{"POST", "/agents/nobody/rotate", "", Operator},
+		{"POST", "/agents/nobody/limit", `{"hourly_limit":5}`, Operator},
 		{"POST", "/agents", `{"name":"bad name!"}`, Operator},
 		{"POST", "/models/reset", `{"id":"a"}`, Operator},
 		{"POST", "/models/enable", `{"id":"a","enabled":true}`, Admin},
@@ -223,4 +224,28 @@ func TestPlainHTTPThroughCloudflareIsRedirected(t *testing.T) {
 		want(t, "over HTTPS", get("GET", "/health", `{"scheme":"https"}`).StatusCode, 200)
 		want(t, "over the private network", get("GET", "/health", "").StatusCode, 200)
 	}
+}
+
+func TestHourlyLimitCanBeChanged(t *testing.T) {
+	f := setup(t, always)
+	admin := signIn(t, f, "ad", Admin)
+	set := func(body string) int {
+		status, _ := admin.call("POST", "/agents/one/limit", body)
+		return status
+	}
+	for _, bad := range []string{`{}`, `{"hourly_limit":0}`, `{"hourly_limit":-1}`, `{"hourly_limit":100001}`} {
+		want(t, "refused "+bad, set(bad), 400)
+	}
+	want(t, "set", set(`{"hourly_limit":1}`), 200)
+	resp, _ := f.chat("a")
+	want(t, "first", resp.StatusCode, 200)
+	resp, _ = f.chat("a")
+	want(t, "over the limit", resp.StatusCode, 403)
+
+	want(t, "raised", set(`{"hourly_limit":50}`), 200)
+	admin.call("POST", "/agents/one/resume", "")
+	resp, _ = f.chat("a")
+	want(t, "same key works again", resp.StatusCode, 200)
+	_, body := admin.call("GET", "/audit", "")
+	want(t, "audited", strings.Contains(body, "set hourly limit to 50"), true)
 }
