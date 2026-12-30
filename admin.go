@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"net"
 	"net/http"
 	"slices"
@@ -491,7 +492,15 @@ func (rt *Router) overview(c *adminContext) (any, error) {
 		}
 		return ""
 	}
-	models, resting := []map[string]any{}, []map[string]any{}
+	// skipped is how long requests still avoid a key because its proxy failed.
+	skipped := func(provider, key string) int {
+		return int(math.Ceil(rt.proxyRestLeft(keyProxy(c.st, provider, key)).Seconds()))
+	}
+	// The short pause that comes with such a failure is not a limit.
+	proxyPause := func(provider, key string, s int) bool {
+		return s <= int(defaultPause.Seconds()) && skipped(provider, key) > 0
+	}
+	models, resting, skips := []map[string]any{}, []map[string]any{}, []map[string]any{}
 	for _, m := range rt.ordered(c.st) {
 		// The model itself rests only when every key does, until the first is back.
 		first, all := 0, true
@@ -504,7 +513,7 @@ func (rt *Router) overview(c *adminContext) (any, error) {
 			if first == 0 || s < first {
 				first = s
 			}
-			if accounts[scoped(m.Provider, key)].BlockedSeconds <= 10 { // not the whole key
+			if accounts[scoped(m.Provider, key)].BlockedSeconds <= 10 && !proxyPause(m.Provider, key, s) { // not the whole key
 				resting = append(resting, map[string]any{"provider": m.Provider, "key": label(m.Provider, key), "model": m.ID, "seconds": s})
 			}
 		}
@@ -523,8 +532,11 @@ func (rt *Router) overview(c *adminContext) (any, error) {
 	providers := []map[string]any{}
 	for _, p := range rt.catalog.list {
 		for _, key := range keysFor(c.st, p.ID) {
-			if s := accounts[scoped(p.ID, key)].BlockedSeconds; s > 10 {
+			if s := accounts[scoped(p.ID, key)].BlockedSeconds; s > 10 && !proxyPause(p.ID, key, s) {
 				resting = append(resting, map[string]any{"provider": p.ID, "key": label(p.ID, key), "model": "all models", "seconds": s})
+			}
+			if s := skipped(p.ID, key); s > 0 {
+				skips = append(skips, map[string]any{"provider": p.ID, "key": label(p.ID, key), "seconds": s})
 			}
 		}
 		active, keys := "", keysFor(c.st, p.ID)
@@ -569,7 +581,7 @@ func (rt *Router) overview(c *adminContext) (any, error) {
 	}
 	return map[string]any{
 		"queued": waiting, "providers": providers, "models": models,
-		"agents": agents, "today": today, "models_updated": updated, "resting": resting,
+		"agents": agents, "today": today, "models_updated": updated, "resting": resting, "skipped": skips,
 	}, nil
 }
 
@@ -655,6 +667,11 @@ func (rt *Router) modelRoutes(handle handleFunc) {
 		rt.audit.Write(Audit{time.Now(), c.user, "woke resting keys", ""})
 		return nil, nil
 	})
+	handle("POST /keys/proxy/wake", Operator, func(c *adminContext) (any, error) {
+		rt.proxyDown.Clear()
+		rt.audit.Write(Audit{time.Now(), c.user, "retried failed proxies", ""})
+		return nil, nil
+	})
 	handle("POST /models/reset", Operator, func(c *adminContext) (any, error) {
 		var in struct{ ID string }
 		if !readInput(c.w, c.r, &in) || !nameOK(in.ID) {
@@ -662,7 +679,12 @@ func (rt *Router) modelRoutes(handle handleFunc) {
 		}
 		rt.health.Reset(in.ID)
 		rt.limiter.Wake(in.ID)
-		rt.proxyDown.Clear()
+		free, _ := rt.catalog.Free()
+		for _, m := range free {
+			if m.ID == in.ID {
+				rt.wakeProxies(c.st, m.Provider)
+			}
+		}
 		rt.audit.Write(Audit{time.Now(), c.user, "reset cooldown", in.ID})
 		return nil, nil
 	})

@@ -71,6 +71,7 @@ func TestRoles(t *testing.T) {
 		{"DELETE", "/keys/none", "", Admin},
 		{"POST", "/keys/none/proxy", `{}`, Admin},
 		{"POST", "/keys/proxy/test", `{}`, Admin},
+		{"POST", "/keys/proxy/wake", "", Operator},
 		{"POST", "/keys/rotation", `{"provider":"uncensoredlabs","on":true}`, Admin},
 		{"POST", "/keys/none/activate", "", Admin},
 		{"GET", "/users", "", Admin},

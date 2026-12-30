@@ -212,6 +212,16 @@ func newHTTPClient() *http.Client {
 	}
 }
 
+// fresh is the client with a new connection for each request, to try again after
+// a kept one died without closing those of other keys.
+func (c *Catalog) fresh() *http.Client {
+	client := *c.client
+	t := client.Transport.(*http.Transport).Clone()
+	t.DisableKeepAlives = true
+	client.Transport = t
+	return &client
+}
+
 func NewCatalog(cfg Config) *Catalog {
 	return &Catalog{client: newHTTPClient(), list: []*Provider{
 		{

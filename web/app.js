@@ -251,6 +251,10 @@ const views = {
         table(["Key", "Provider", "Model", "Tries again in"], o.resting.map(r => [r.key, r.provider, r.model, howLong(r.seconds)]), "cards"),
         can("operator") && act("Try them now", "POST", "/keys/wake", {},
           "The providers may have asked for these waits. Try every resting key now?")),
+      o.skipped.length > 0 && panel("Keys skipped after a proxy failure",
+        el("p", { class: "muted" }, "Still used when nothing else can serve a request. A proxy is changed under Provider keys."),
+        table(["Key", "Provider", "Tried again in"], o.skipped.map(k => [k.key, k.provider, howLong(k.seconds)]), "cards"),
+        can("operator") && act("Retry proxies now", "POST", "/keys/proxy/wake", {})),
       lanes.board,
       el("div", { class: "grid" }, o.providers.map(providerCard)),
     ];

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
@@ -544,13 +545,45 @@ func (rt *Router) proxyUp(st *State, lanes []string) []string {
 		if i < 0 {
 			return false
 		}
-		until, ok := rt.proxyDown.Load(keyProxy(st, free[i].Provider, key))
-		return ok && time.Now().Before(until.(time.Time))
+		return rt.proxyRestLeft(keyProxy(st, free[i].Provider, key)) > 0
 	})
 	if len(up) == 0 {
 		return lanes
 	}
 	return up
+}
+
+// restProxy has requests avoid a proxy, by its keyProxy name, for a while.
+// Rests that are over are dropped here, so that they do not pile up.
+func (rt *Router) restProxy(id string) {
+	now := time.Now()
+	rt.proxyDown.Range(func(other, until any) bool {
+		if !now.Before(until.(time.Time)) {
+			rt.proxyDown.Delete(other)
+		}
+		return true
+	})
+	if id != "" {
+		rt.proxyDown.Store(id, now.Add(proxyRest))
+	}
+}
+
+// proxyRestLeft is how much longer requests avoid a proxy, or 0.
+func (rt *Router) proxyRestLeft(id string) time.Duration {
+	until, ok := rt.proxyDown.Load(id)
+	if !ok {
+		return 0
+	}
+	return max(0, time.Until(until.(time.Time)))
+}
+
+// wakeProxies ends the rests of one provider's proxies.
+func (rt *Router) wakeProxies(st *State, provider string) {
+	for _, k := range st.ProviderKeys {
+		if k.Provider == provider {
+			rt.proxyDown.Delete(string(k.ProxyCipher))
+		}
+	}
 }
 
 // estimate is a request's likely cost against a daily allowance.
@@ -683,6 +716,7 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 		slog.Error("provider key", "provider", provider.ID, "err", err)
 		rt.health.Abandon(model)
 		note(500, "key unreadable")
+		rt.restProxy(keyProxy(c.st, provider.ID, keyID))
 		f := &failure{status: http.StatusInternalServerError, code: "key_unreadable", drop: siblings}
 		if keyID != "" {
 			f.drop, f.dropKey = nil, keyID
@@ -746,9 +780,7 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 		slog.Warn("provider proxy failed", "model", model, "key", cmpOr(keyLabel, "active"), "proxy", maskProxyURL(proxy), "err", msg)
 		rt.health.Abandon(model)
 		noteReason(http.StatusBadGateway, "proxy_failed", reason)
-		if id := keyProxy(c.st, provider.ID, keyID); id != "" {
-			rt.proxyDown.Store(id, time.Now().Add(proxyRest))
-		}
+		rt.restProxy(keyProxy(c.st, provider.ID, keyID))
 		if keyID != "" {
 			rt.limiter.Block(lane, defaultPause, true)
 			return skip, &failure{status: http.StatusBadGateway, code: "proxy_failed", dropKey: keyID}
@@ -784,11 +816,11 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 	// A kept connection may have died since, at the proxy's end or the
 	// provider's. Trying once on a new one tells which; free requests cost nothing.
 	if err != nil && proxy != nil && reused.Load() && r.Context().Err() == nil && !timedOut.Load() {
-		rt.catalog.client.CloseIdleConnections()
-		connected.Store(false)
-		handshakes.Store(0)
-		if req, err = newRequest(); err == nil {
-			resp, err = rt.catalog.client.Do(req)
+		if again, buildErr := newRequest(); buildErr == nil {
+			connected.Store(false)
+			handshakes.Store(0)
+			req = again
+			resp, err = rt.catalog.fresh().Do(req)
 		}
 	}
 	if err != nil {
@@ -804,7 +836,7 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 	}
 	defer resp.Body.Close()
 
-	if proxy != nil && strings.HasPrefix(provider.base, "http://") && resp.StatusCode == http.StatusProxyAuthRequired {
+	if proxy != nil && req.URL.Scheme == "http" && resp.StatusCode == http.StatusProxyAuthRequired {
 		settle(0)
 		return proxyFailed("rejected credentials (407)")
 	}
@@ -916,10 +948,12 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 // tunnel, which makes the failure the provider's: the handshake with the
 // provider had begun (the second one, when the proxy itself speaks TLS). A
 // certificate that does not verify still counts against the proxy, which may be
-// intercepting.
+// intercepting, unless it has only expired.
 func pastProxy(err error, proxy *url.URL, req *http.Request, handshakes int32) bool {
 	var cert *tls.CertificateVerificationError
-	if req == nil || req.URL.Scheme != "https" || errors.As(err, &cert) {
+	var invalid x509.CertificateInvalidError
+	expired := errors.As(err, &invalid) && invalid.Reason == x509.Expired
+	if req.URL.Scheme != "https" || errors.As(err, &cert) && !expired {
 		return false
 	}
 	if proxy.Scheme == "https" {
