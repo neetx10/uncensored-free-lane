@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -477,21 +478,36 @@ func (rt *Router) whyUnavailable(st *State) string {
 	return "No free models are available. " + strings.Join(why, "; ") + "."
 }
 
-// providerKey decrypts a key in rotation, or the provider's active key.
-func (rt *Router) providerKey(st *State, provider, id string) (secret, label string, err error) {
+// providerKey decrypts a key in rotation, or the provider's active key, along
+// with its optional outbound proxy URL.
+func (rt *Router) providerKey(st *State, provider, id string) (secret, label string, proxy *url.URL, err error) {
 	rotating := id != ""
 	if !rotating {
 		id = st.Active[provider]
 	}
 	i := slices.IndexFunc(st.ProviderKeys, func(k ProviderKey) bool { return k.ID == id })
 	if i < 0 {
-		return "", "", errors.New("no such key")
+		return "", "", nil, errors.New("no such key")
 	}
+	k := st.ProviderKeys[i]
 	if rotating {
-		label = st.ProviderKeys[i].Label
+		label = k.Label
 	}
-	secret, err = rt.vault.Open(id, st.ProviderKeys[i].Cipher)
-	return secret, label, err
+	secret, err = rt.vault.Open(id, k.Cipher)
+	if err != nil {
+		return "", label, nil, err
+	}
+	if len(k.ProxyCipher) > 0 {
+		raw, err := rt.vault.Open(id+":proxy", k.ProxyCipher)
+		if err != nil {
+			return "", label, nil, err
+		}
+		proxy, err = parseProxyURL(raw)
+		if err != nil {
+			return "", label, nil, err
+		}
+	}
+	return secret, label, proxy, nil
 }
 
 // estimate is a request's likely cost against a daily allowance.
@@ -619,7 +635,7 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 			siblings = append(siblings, m.ID)
 		}
 	}
-	key, keyLabel, err := rt.providerKey(c.st, provider.ID, keyID)
+	key, keyLabel, proxy, err := rt.providerKey(c.st, provider.ID, keyID)
 	if err != nil {
 		slog.Error("provider key", "provider", provider.ID, "err", err)
 		rt.health.Abandon(model)
@@ -627,7 +643,7 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 		return skip, &failure{status: http.StatusInternalServerError, code: "key_unreadable", drop: siblings}
 	}
 
-	ctx, cancel := context.WithCancel(r.Context())
+	ctx, cancel := context.WithCancel(withProxy(r.Context(), proxy))
 	defer cancel()
 	limit := rt.cfg.NonStreamLimit
 	if c.Stream {
@@ -647,16 +663,52 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
 
+	proxyReason := func(msg string) string {
+		if proxy == nil {
+			return ""
+		}
+		return clip("proxy "+maskProxyURL(proxy)+": "+msg, 200)
+	}
+	noteReason := func(status int, result, reason string) {
+		note(status, result)
+		if reason != "" {
+			c.rec.Attempts[len(c.rec.Attempts)-1].Reason = reason
+		}
+	}
+	// A broken per-key proxy never falls back to direct. While rotating, pause
+	// this key briefly and let another key serve the same model.
+	proxyFailed := func(msg string) (verdict, *failure) {
+		reason := proxyReason(msg)
+		slog.Warn("provider proxy failed", "model", model, "key", cmpOr(keyLabel, "active"), "proxy", maskProxyURL(proxy), "err", msg)
+		if keyID != "" {
+			rt.health.Abandon(model)
+			rt.limiter.Block(lane, defaultPause, true)
+			noteReason(http.StatusBadGateway, "proxy_failed", reason)
+			return skip, &failure{status: http.StatusBadGateway, code: "proxy_failed", dropKey: keyID}
+		}
+		v, f := fail(http.StatusBadGateway, "proxy_failed", 0, nil)
+		c.rec.Attempts[len(c.rec.Attempts)-1].Reason = reason
+		return v, f
+	}
 	// Free requests are not charged, so trying another model is always safe.
 	transportFailure := func(err error) (verdict, *failure) {
 		switch {
 		case r.Context().Err() != nil:
 			return clientLeft()
 		case timedOut.Load():
-			return fail(http.StatusGatewayTimeout, "timeout", 0, nil)
+			v, f := fail(http.StatusGatewayTimeout, "timeout", 0, nil)
+			if proxy != nil {
+				c.rec.Attempts[len(c.rec.Attempts)-1].Reason = proxyReason("timed out")
+			}
+			return v, f
 		}
-		slog.Warn("provider request failed", "model", model, "err", err)
-		return fail(http.StatusBadGateway, "connection_failed", 0, nil)
+		msg := redactProxyErr(err, proxy)
+		slog.Warn("provider request failed", "model", model, "err", msg)
+		v, f := fail(http.StatusBadGateway, "connection_failed", 0, nil)
+		if proxy != nil {
+			c.rec.Attempts[len(c.rec.Attempts)-1].Reason = proxyReason(msg)
+		}
+		return v, f
 	}
 	// Count the request against the daily allowance, then correct it.
 	guess := estimate(provider, c.Request)
@@ -666,9 +718,17 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 	resp, err := rt.catalog.client.Do(req)
 	if err != nil {
 		spent = 0
+		if proxy != nil && r.Context().Err() == nil && !timedOut.Load() {
+			return proxyFailed(redactProxyErr(err, proxy))
+		}
 		return transportFailure(err)
 	}
 	defer resp.Body.Close()
+
+	if proxy != nil && resp.StatusCode == http.StatusProxyAuthRequired {
+		settle(0)
+		return proxyFailed("rejected credentials (407)")
+	}
 
 	if resp.StatusCode/100 != 2 {
 		settle(0)

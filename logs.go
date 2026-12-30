@@ -144,7 +144,7 @@ type Attempt struct {
 	Status int    `json:"status,omitempty"`
 	Result string `json:"result"`
 	MS     int64  `json:"ms"`
-	// What the provider said when it turned a key away.
+	// What the provider said when it turned a key away, or why a proxy failed.
 	RetryAfter int    `json:"retry_after_s,omitempty"`
 	Reason     string `json:"reason,omitempty"`
 }

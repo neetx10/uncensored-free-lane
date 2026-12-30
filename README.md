@@ -13,7 +13,7 @@ Add one provider or both. When UncensoredLabs is at its limit, `auto-free` uses 
 
 By default each provider uses **one active key**. The others are spares, and switching keeps the same limits.
 
-You can turn on **rotation** for a provider under *Provider keys*. Requests then take its keys one after another, each with its own limits and daily count. A key that is told it has sent too much on a model stops using that model, for as long as the provider asks and at least 90 seconds (then 3 and 10 minutes if it keeps happening). If a second model is refused on the same key, the whole key rests, unless the provider's message names the model, which makes the limit that model's own. The log keeps the provider's wait and message, **Overview** lists resting keys, and an operator can try them again at once. When every free model is resting, requests get `keys_resting` with a `Retry-After`. Being told it has too many *at once* is different: the key is not rested, it just waits for one of its requests to finish, and the lower limit is remembered for a minute. A provider can hold up to 20 keys.
+You can turn on **rotation** for a provider under *Provider keys*. Requests then take its keys one after another, each with its own limits and daily count. Each key can also have its own optional outbound proxy (`http://`, `https://`, `socks5://` or `socks5h://`, with optional `user:pass@`), stored encrypted and never read back in full; a failed per-key proxy never falls back to a direct connection and is logged on the request as `proxy_failed` with the masked proxy address and redacted reason. A key that is told it has sent too much on a model stops using that model, for as long as the provider asks and at least 90 seconds (then 3 and 10 minutes if it keeps happening). If a second model is refused on the same key, the whole key rests, unless the provider's message names the model, which makes the limit that model's own. The log keeps the provider's wait and message, **Overview** lists resting keys, and an operator can try them again at once. When every free model is resting, requests get `keys_resting` with a `Retry-After`. Being told it has too many *at once* is different: the key is not rested, it just waits for one of its requests to finish, and the lower limit is remembered for a minute. A provider can hold up to 20 keys.
 
 **Read this first.** Both providers forbid using several free accounts to get past their limits ([UncensoredLabs](https://uncensoredlabs.dev/terms), [Inferway](https://inferway.ai/aup)). Doing so can get all of those accounts banned. Rotation is off unless you turn it on, and you are responsible for how you use it. Free allowances are for your own use; do not share or resell them.
 
@@ -104,6 +104,7 @@ Reset a forgotten password with `docker compose run --rm freelane user NAME ROLE
 | `INFERWAY_DAILY_TOKENS` | `1400000` | Daily count, with output weighted 6 times |
 | `UNCENSOREDLABS_BASE_URL`, `INFERWAY_BASE_URL` | the public APIs | For testing |
 | `TRUST_PROXY` | `false` | Behind Cloudflare: read the client address from it, and redirect its plain-HTTP visitors to HTTPS |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | unset | Standard outbound proxy settings for model-list refreshes and keys without their own proxy |
 
 ## Limits
 

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -67,10 +69,109 @@ type Catalog struct {
 	updated time.Time
 }
 
+type proxyCtxKey struct{}
+
+// parseProxyURL validates an optional outbound proxy URL. An empty string means
+// no per-key proxy (fall back to the environment proxy or direct connection).
+func parseProxyURL(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if len(raw) > 512 {
+		return nil, errors.New("the proxy URL is too long")
+	}
+	for _, c := range raw {
+		if c <= 0x20 || c == 0x7f {
+			return nil, errors.New("the proxy URL must not contain spaces or control characters")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, errors.New("that does not look like a proxy URL")
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, errors.New("use http://, https://, socks5:// or socks5h:// for the proxy URL")
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("the proxy URL needs a host")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return nil, errors.New("the proxy port must be between 1 and 65535")
+		}
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("the proxy URL must not include a path, query or fragment")
+	}
+	u.Path, u.RawPath = "", ""
+	return u, nil
+}
+
+// maskProxyURL returns a credential-free form of u suitable for display and logs.
+func maskProxyURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if u.User != nil {
+		return u.Scheme + "://***@" + u.Host
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// redactProxyErr removes proxy credentials from a transport error string.
+func redactProxyErr(err error, proxy *url.URL) string {
+	s := err.Error()
+	if proxy == nil || proxy.User == nil {
+		return s
+	}
+	if full := proxy.User.String(); full != "" {
+		s = strings.ReplaceAll(s, full, "***")
+	}
+	if u := proxy.User.Username(); u != "" {
+		s = strings.ReplaceAll(s, url.QueryEscape(u), "***")
+		s = strings.ReplaceAll(s, url.PathEscape(u), "***")
+		if len(u) >= 4 {
+			s = strings.ReplaceAll(s, u, "***")
+		} else {
+			s = strings.ReplaceAll(s, u+"@", "***@")
+		}
+	}
+	if p, ok := proxy.User.Password(); ok && p != "" {
+		s = strings.ReplaceAll(s, url.QueryEscape(p), "***")
+		s = strings.ReplaceAll(s, url.PathEscape(p), "***")
+		if len(p) >= 4 {
+			s = strings.ReplaceAll(s, p, "***")
+		} else {
+			s = strings.ReplaceAll(s, ":"+p+"@", ":***@")
+		}
+	}
+	return s
+}
+
+func withProxy(ctx context.Context, u *url.URL) context.Context {
+	if u == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, proxyCtxKey{}, u)
+}
+
 func newHTTPClient() *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.MaxIdleConns, t.MaxIdleConnsPerHost, t.IdleConnTimeout = 8, 4, 60*time.Second
 	t.ReadBufferSize, t.WriteBufferSize = 4<<10, 4<<10
+	// Go keys idle pools by proxy URL, so one shared transport keeps per-key
+	// proxies isolated without multiplying connection pools in memory.
+	t.Proxy = func(req *http.Request) (*url.URL, error) {
+		if u, ok := req.Context().Value(proxyCtxKey{}).(*url.URL); ok && u != nil {
+			return u, nil
+		}
+		return http.ProxyFromEnvironment(req)
+	}
 	return &http.Client{
 		Transport: t,
 		// Never carry an API key or prompts to another address.
@@ -221,8 +322,8 @@ func nameOK(id string) bool {
 }
 
 // CheckKey asks a provider whether a key is valid. It is free and runs no model.
-func (c *Catalog) CheckKey(ctx context.Context, p *Provider, key string) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+func (c *Catalog) CheckKey(ctx context.Context, p *Provider, key string, proxy *url.URL) error {
+	ctx, cancel := context.WithTimeout(withProxy(ctx, proxy), 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.base+p.keyPath, nil)
 	if err != nil {
@@ -238,4 +339,30 @@ func (c *Catalog) CheckKey(ctx context.Context, p *Provider, key string) error {
 		return errors.New("the provider rejected this key")
 	}
 	return nil
+}
+
+// TestProxy checks whether proxy can reach a provider's public model list. It
+// sends no API key or prompt.
+func (c *Catalog) TestProxy(ctx context.Context, p *Provider, proxy *url.URL) (status int, ms int64, err error) {
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(withProxy(ctx, proxy), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.base+"/models", nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return 0, time.Since(start).Milliseconds(), errors.New("proxy connection failed: " + redactProxyErr(err, proxy))
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	ms = time.Since(start).Milliseconds()
+	if resp.StatusCode == http.StatusProxyAuthRequired {
+		return resp.StatusCode, ms, errors.New("the proxy rejected its username or password (407)")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return resp.StatusCode, ms, fmt.Errorf("the provider returned %s through the proxy", resp.Status)
+	}
+	return resp.StatusCode, ms, nil
 }

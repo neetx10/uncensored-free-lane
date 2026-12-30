@@ -50,12 +50,14 @@ type Agent struct {
 }
 
 type ProviderKey struct {
-	ID       string    `json:"id"`
-	Provider string    `json:"provider"`
-	Label    string    `json:"label"`
-	Last4    string    `json:"last4"`
-	Cipher   []byte    `json:"cipher"`
-	Added    time.Time `json:"added"`
+	ID          string    `json:"id"`
+	Provider    string    `json:"provider"`
+	Label       string    `json:"label"`
+	Last4       string    `json:"last4"`
+	Cipher      []byte    `json:"cipher"`
+	ProxyHost   string    `json:"proxy_host,omitempty"`   // redacted scheme://host:port for display
+	ProxyCipher []byte    `json:"proxy_cipher,omitempty"` // encrypted full proxy URL
+	Added       time.Time `json:"added"`
 }
 
 // State is everything that changes rarely. It is replaced, never modified, once
@@ -245,7 +247,7 @@ func (v *Vault) Seal(id, secret string) []byte {
 func (v *Vault) Open(id string, sealed []byte) (string, error) {
 	b, err := v.aead.Open(nil, nil, sealed, []byte(id))
 	if err != nil {
-		return "", errors.New("cannot decrypt the provider key: is the master key correct?")
+		return "", errors.New("cannot decrypt the provider key or proxy: is the master key correct?")
 	}
 	return string(b), nil
 }

@@ -236,6 +236,11 @@ func serve() error {
 		if _, err := vault.Open(k.ID, k.Cipher); err != nil {
 			return err
 		}
+		if len(k.ProxyCipher) > 0 {
+			if _, err := vault.Open(k.ID+":proxy", k.ProxyCipher); err != nil {
+				return err
+			}
+		}
 	}
 	if len(st.Users) == 0 {
 		slog.Warn("first-time setup: open the dashboard and enter this one-time code", "code", rt.OpenSetup())

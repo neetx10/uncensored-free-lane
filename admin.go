@@ -717,14 +717,16 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 		out := []map[string]any{}
 		for _, k := range c.st.ProviderKeys {
 			out = append(out, map[string]any{"id": k.ID, "label": k.Label, "last4": k.Last4, "added": k.Added,
-				"provider": k.Provider, "active": k.ID == c.st.Active[k.Provider], "rotating": c.st.Rotate[k.Provider]})
+				"provider": k.Provider, "active": k.ID == c.st.Active[k.Provider], "rotating": c.st.Rotate[k.Provider],
+				"proxy": k.ProxyHost})
 		}
 		return out, nil
 	})
 	handle("POST /keys", Admin, func(c *adminContext) (any, error) {
 		var in struct {
 			Provider, Label, Key string
-			FreeOnly             bool `json:"free_only"`
+			FreeOnly             bool   `json:"free_only"`
+			ProxyURL             string `json:"proxy_url"`
 		}
 		if !readInput(c.w, c.r, &in) {
 			return nil, bad("invalid input")
@@ -740,15 +742,28 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 		if p == nil {
 			return nil, bad("unknown provider")
 		}
+		proxy, err := parseProxyURL(in.ProxyURL)
+		if err != nil {
+			return nil, bad(err.Error())
+		}
 		// Replies from such a provider do not say whether they were free.
 		if p.tierHeader == "" && !in.FreeOnly {
 			return nil, bad("confirm that this key cannot spend money: see the note under the form")
 		}
-		if err := rt.catalog.CheckKey(c.r.Context(), p, in.Key); err != nil {
+		if err := rt.catalog.CheckKey(c.r.Context(), p, in.Key, proxy); err != nil {
 			return nil, bad(err.Error())
 		}
 		id := randomHex(8)
-		return nil, rt.change(c, "added provider key", in.Label, func(st *State) error {
+		proxyHost := maskProxyURL(proxy)
+		var proxyCipher []byte
+		if proxy != nil {
+			proxyCipher = rt.vault.Seal(id+":proxy", proxy.String())
+		}
+		target := in.Label
+		if proxyHost != "" {
+			target += " via " + proxyHost
+		}
+		return nil, rt.change(c, "added provider key", target, func(st *State) error {
 			have := 0
 			for _, k := range st.ProviderKeys {
 				if k.Provider == p.ID {
@@ -759,7 +774,8 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 				return bad("that provider already has " + strconv.Itoa(maxKeys) + " keys")
 			}
 			st.ProviderKeys = append(st.ProviderKeys, ProviderKey{ID: id, Provider: p.ID, Label: in.Label,
-				Last4: in.Key[len(in.Key)-4:], Cipher: rt.vault.Seal(id, in.Key), Added: time.Now()})
+				Last4: in.Key[len(in.Key)-4:], Cipher: rt.vault.Seal(id, in.Key),
+				ProxyHost: proxyHost, ProxyCipher: proxyCipher, Added: time.Now()})
 			if st.Active[p.ID] == "" {
 				st.Active[p.ID] = id
 			}
@@ -769,6 +785,90 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 	find := func(st *State, id string) int {
 		return slices.IndexFunc(st.ProviderKeys, func(k ProviderKey) bool { return k.ID == id })
 	}
+	handle("POST /keys/proxy/test", Admin, func(c *adminContext) (any, error) {
+		var in struct {
+			ID       string `json:"id"`
+			Provider string `json:"provider"`
+			ProxyURL string `json:"proxy_url"`
+		}
+		if !readInput(c.w, c.r, &in) {
+			return nil, bad("invalid input")
+		}
+		var p *Provider
+		if in.ID != "" {
+			i := find(c.st, in.ID)
+			if i < 0 {
+				return nil, missing("key")
+			}
+			p = rt.catalog.Get(c.st.ProviderKeys[i].Provider)
+			if strings.TrimSpace(in.ProxyURL) == "" {
+				if len(c.st.ProviderKeys[i].ProxyCipher) == 0 {
+					return nil, bad("that key has no proxy set")
+				}
+				raw, err := rt.vault.Open(in.ID+":proxy", c.st.ProviderKeys[i].ProxyCipher)
+				if err != nil {
+					return nil, err
+				}
+				in.ProxyURL = raw
+			}
+		} else {
+			p = rt.catalog.Get(in.Provider)
+		}
+		if p == nil {
+			return nil, bad("unknown provider")
+		}
+		proxy, err := parseProxyURL(in.ProxyURL)
+		if err != nil {
+			return nil, bad(err.Error())
+		}
+		if proxy == nil {
+			return nil, bad("enter a proxy URL to test")
+		}
+		status, ms, err := rt.catalog.TestProxy(c.r.Context(), p, proxy)
+		if err != nil {
+			return nil, bad(err.Error())
+		}
+		return map[string]any{"ok": true, "status": status, "ms": ms, "proxy": maskProxyURL(proxy)}, nil
+	})
+	handle("POST /keys/{id}/proxy", Admin, func(c *adminContext) (any, error) {
+		id := c.r.PathValue("id")
+		i := find(c.st, id)
+		if i < 0 {
+			return nil, missing("key")
+		}
+		var in struct {
+			ProxyURL string `json:"proxy_url"`
+		}
+		if !readInput(c.w, c.r, &in) {
+			return nil, bad("invalid input")
+		}
+		proxy, err := parseProxyURL(in.ProxyURL)
+		if err != nil {
+			return nil, bad(err.Error())
+		}
+		proxyHost := maskProxyURL(proxy)
+		action, target := "cleared provider key proxy", c.st.ProviderKeys[i].Label
+		if proxy != nil {
+			action, target = "set provider key proxy", c.st.ProviderKeys[i].Label+" -> "+proxyHost
+		}
+		err = rt.change(c, action, target, func(st *State) error {
+			i := find(st, id)
+			if i < 0 {
+				return missing("key")
+			}
+			st.ProviderKeys[i].ProxyHost = proxyHost
+			if proxy != nil {
+				st.ProviderKeys[i].ProxyCipher = rt.vault.Seal(id+":proxy", proxy.String())
+			} else {
+				st.ProviderKeys[i].ProxyCipher = nil
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"proxy": proxyHost}, nil
+	})
 	handle("POST /keys/rotation", Admin, func(c *adminContext) (any, error) {
 		var in struct {
 			Provider string

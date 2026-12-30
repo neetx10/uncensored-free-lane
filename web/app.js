@@ -4,7 +4,7 @@
 const $ = id => document.getElementById(id);
 const RANK = { viewer: 1, operator: 2, admin: 3 };
 const LANE_MS = 15 * 60 * 1000;
-let me = null, tab = "Overview", shownTab = "", timer = null, newKey = null;
+let me = null, tab = "Overview", shownTab = "", timer = null, newKey = null, proxyEdit = "";
 const filters = { agent: "", model: "", errors: false, days: 7 };
 
 function build(e, props, kids) {
@@ -272,7 +272,7 @@ const views = {
           el("div", { class: "chain" }, (r.attempts || []).map((a, i) => [i > 0 && "→",
             pill(a.result === "ok" ? "good" : "bad", a.model + (a.key ? " [" + a.key + "]" : "") + (a.result === "ok" ? "" : ": " + a.result) +
               (a.retry_after_s ? " · asked to wait " + howLong(a.retry_after_s) : "") + " · " + secs(a.ms))]),
-          // What the provider said when it turned a key away, once each.
+          // What the provider said when it turned a key away, or why a proxy failed, once each.
           [...new Set((r.attempts || []).map(a => a.reason).filter(Boolean))].map(t => el("small", { class: "reason" }, t))),
           pill(r.status >= 400 ? "bad" : "good", r.status + " " + r.outcome),
           el("div", { class: "stack" }, num(r.tokens_in) + " / " + num(r.tokens_out), r.tokens_cached > 0 && el("small", null, num(r.tokens_cached) + " cached")),
@@ -339,16 +339,42 @@ const views = {
 
   async "Provider keys"() {
     const keys = await api("GET", "/keys");
+    const status = el("p", { class: "muted", role: "status", hidden: true });
+    const runTest = async payload => {
+      status.hidden = false;
+      status.className = "muted";
+      status.textContent = "Testing proxy...";
+      $("error").textContent = "";
+      try {
+        const res = await api("POST", "/keys/proxy/test", payload);
+        status.className = "notice new-key";
+        status.textContent = "Proxy OK (" + res.status + ") in " + res.ms + " ms via " + res.proxy + ".";
+      } catch (e) {
+        status.className = "error";
+        status.textContent = e.message;
+      }
+    };
+    const addForm = form([{ name: "provider", options: ["uncensoredlabs", "inferway"] }, { name: "label", hint: "Label" },
+      { name: "key", type: "password", hint: "API key" }, { name: "proxy_url", type: "password", hint: "Proxy URL (optional)" }],
+      "Add key", async d => {
+        const free_only = d.provider === "inferway" && confirm(
+          "Inferway charges automatically after the free allowance if the account has money. Confirm that this account has never added funds, or that this key is set to \"Free quota and token packs only\" and has no token pack.");
+        await api("POST", "/keys", { ...d, free_only });
+      });
+    addForm.insertBefore(button("Test proxy", () => runTest({
+      provider: addForm.elements.provider.value,
+      proxy_url: addForm.elements.proxy_url.value,
+    })), addForm.lastElementChild);
+    const editing = keys.find(k => k.id === proxyEdit);
+    const editInput = editing && el("input", { name: "proxy_url", type: "password",
+      placeholder: "http://, https://, socks5:// or socks5h://host:port",
+      "aria-label": "Proxy URL for " + editing.label, autocomplete: "new-password" });
     return [
+      status,
       panel("Add a key",
-        el("p", { class: "muted" }, "Keys are stored encrypted and cannot be read back. Each provider uses its active key, unless you turn on rotation below."),
-        form([{ name: "provider", options: ["uncensoredlabs", "inferway"] }, { name: "label", hint: "Label" },
-          { name: "key", type: "password", hint: "API key" }], "Add key", async d => {
-          const free_only = d.provider === "inferway" && confirm(
-            "Inferway charges automatically after the free allowance if the account has money. Confirm that this account has never added funds, or that this key is set to \"Free quota and token packs only\" and has no token pack.");
-          await api("POST", "/keys", { ...d, free_only });
-        }),
-        el("p", { class: "muted" }, "Inferway: create the key with the spend limit \"Free quota and token packs only\".")),
+        el("p", { class: "muted" }, "Keys and proxy URLs are stored encrypted and cannot be read back. Each provider uses its active key, unless you turn on rotation below."),
+        addForm,
+        el("p", { class: "muted" }, "Proxy URLs accept http://, https://, socks5:// or socks5h:// (optional user:pass@). Leave empty for the router's default connection. Inferway: create the key with the spend limit \"Free quota and token packs only\".")),
       panel("Use all keys in turn",
         el("p", { class: "muted" }, "Requests take a provider's keys one after another, each with its own limits. Providers forbid using several free accounts to get past their limits, and can ban them."),
         table(["Provider", "Keys", "Rotation", ""], ["uncensoredlabs", "inferway"].map(p => {
@@ -357,11 +383,34 @@ const views = {
             (on || mine.length > 1) && act(on ? "Turn off" : "Turn on", "POST", "/keys/rotation", { provider: p, on: !on },
               on ? "" : "Turn on rotation for " + p + "? If these keys belong to different free accounts, this breaks the provider's terms and the accounts can be banned.")];
         }))),
-      panel("Stored keys", table(["Provider", "Label", "Ends in", "Added", "Status", ""], keys.map(k => [
-        k.provider, k.label, "…" + k.last4, new Date(k.added).toLocaleDateString(), k.rotating ? pill("good", "in turn") : k.active ? pill("good", "active") : pill("idle", "stored"),
+      panel("Stored keys", table(["Provider", "Label", "Ends in", "Proxy", "Added", "Status", ""], keys.map(k => [
+        k.provider, k.label, "…" + k.last4,
+        k.proxy ? el("code", null, k.proxy) : el("span", { class: "muted" }, "direct"),
+        new Date(k.added).toLocaleDateString(),
+        k.rotating ? pill("good", "in turn") : k.active ? pill("good", "active") : pill("idle", "stored"),
         [ !k.active && !k.rotating && act("Use this", "POST", "/keys/" + k.id + "/activate"),
+          button(proxyEdit === k.id ? "Close" : "Proxy", () => { proxyEdit = proxyEdit === k.id ? "" : k.id; render(); }),
+          k.proxy && button("Test proxy", () => runTest({ id: k.id })),
           act("Remove", "DELETE", "/keys/" + k.id, null, "Remove the key " + k.label + "?") ],
-      ]))),
+      ])),
+      editing && el("form", { class: "row", onsubmit: async ev => {
+        ev.preventDefault();
+        try {
+          await api("POST", "/keys/" + editing.id + "/proxy", { proxy_url: editInput.value });
+          proxyEdit = "";
+          await render();
+        } catch (e) { fail(e); }
+      } },
+        el("small", null, "Proxy for " + editing.label + (editing.proxy ? " (" + editing.proxy + ")" : " (direct)")),
+        editInput,
+        el("button", { class: "primary" }, "Save"),
+        button("Test", () => runTest({ id: editing.id, proxy_url: editInput.value })),
+        editing.proxy && button("Clear proxy", async () => {
+          if (!confirm("Remove the proxy from " + editing.label + "?")) return;
+          try { await api("POST", "/keys/" + editing.id + "/proxy", { proxy_url: "" }); proxyEdit = ""; await render(); }
+          catch (e) { fail(e); }
+        }),
+        button("Cancel", () => { proxyEdit = ""; render(); }))),
     ];
   },
 
@@ -403,7 +452,7 @@ async function render() {
   clearTimeout(timer);
   if (!me) return;
   $("tabs").replaceChildren(...Object.keys(views).filter(t => !needs[t] || can(needs[t])).map(t =>
-    el("button", { type: "button", "aria-current": t === tab && "page", onclick: () => { tab = t; render(); } },
+    el("button", { type: "button", "aria-current": t === tab && "page", onclick: () => { if (t !== tab) proxyEdit = ""; tab = t; render(); } },
       svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, svg("path", { d: icons[t] })), t)));
   $("title").textContent = tab;
   try {
@@ -434,7 +483,7 @@ document.addEventListener("visibilitychange", () => {
 
 // Signed out: offer first-time setup while there is no user, otherwise sign-in.
 async function showLogin() {
-  me = null; newKey = null; shownTab = ""; clearTimeout(timer);
+  me = null; newKey = null; proxyEdit = ""; shownTab = ""; clearTimeout(timer);
   $("view").replaceChildren(); $("tip").hidden = true;
   $("app").hidden = true;
   let needed = false;
