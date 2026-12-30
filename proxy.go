@@ -399,7 +399,13 @@ func (rt *Router) forward(w http.ResponseWriter, r *http.Request, agent string, 
 		}
 		waitStart := time.Now()
 		ctx, cancel := context.WithDeadline(r.Context(), queueUntil)
-		lanes := rt.proxyUp(st, rt.lanes(st, pool, req, badKeys))
+		lanes := rt.lanes(st, pool, req, badKeys)
+		// Resting lanes are dropped first: with them in, a key that cannot be used would
+		// count as the one to use instead of a key whose proxy failed.
+		if ready := rt.limiter.Open(lanes, queueUntil); len(ready) > 0 {
+			lanes = ready
+		}
+		lanes = rt.proxyUp(st, lanes)
 		lane, release, err := rt.limiter.Acquire(ctx, agent, lanes, len(c.rec.Attempts) > 0)
 		cancel()
 		c.rec.WaitMS += time.Since(waitStart).Milliseconds()

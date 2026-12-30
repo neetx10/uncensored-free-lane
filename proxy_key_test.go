@@ -481,6 +481,23 @@ func TestRotatingKeyProxyRests(t *testing.T) {
 	}
 }
 
+// The only key with a working proxy is resting after a limit: the request must
+// not wait for it while the other key can still be tried.
+func TestRestingKeyDoesNotHideTheOtherOne(t *testing.T) {
+	f := rotating(setup(t, always), uncensoredLabs, "k3")
+	admin := signIn(t, f, "ad", Admin)
+	status, body := admin.call("POST", "/keys/k1/proxy", fmt.Sprintf(`{"proxy_url":%q}`, deadProxyURL(t, "u", "p")))
+	want(t, "set dead proxy "+body, status, 200)
+	f.chat("a")           // k1's proxy fails, then k3 answers
+	f.rt.limiter.Wake("") // k1's short pause is over; the proxy is still skipped
+	f.rt.limiter.Rest("a#k3", time.Hour)
+
+	start := time.Now()
+	f.chat("a")
+	want(t, "no wait for the resting key", time.Since(start) < time.Second, true)
+	want(t, "the other key is tried", f.records()[0].Outcome, "proxy_failed")
+}
+
 // A proxy whose kept connection dies is told apart from a failing model.
 func TestDeadReusedProxyConnection(t *testing.T) {
 	var drop, die atomic.Bool
