@@ -19,8 +19,9 @@ type bucket struct {
 	rpm, concurrency, inflight int
 	starts                     []time.Time
 	blockedUntil               time.Time
-	account                    string // the provider, for model buckets
-	strikes                    int    // limits hit since a rotating key last answered
+	limitedUntil               time.Time // a model on a key: resting after "too many"
+	account                    string    // the provider, for model buckets
+	strikes                    int       // limits hit since a rotating key last answered
 	// The provider would run no more than held at once; believed until heldUntil.
 	held      int
 	heldUntil time.Time
@@ -189,26 +190,81 @@ func (l *Limiter) keyBucket(lane string) *bucket {
 	return b
 }
 
-// Rest pauses a rotating key that was told it has sent too much: at least as long
-// as the provider asks, and longer each time it happens again.
+// Rest pauses a rotating key's use of one model after the provider said it has
+// sent too much: at least as long as the provider asks, and longer each time it
+// happens again. Providers do not say whether they count by model or by key, so
+// the key's other models carry on until one of them is refused too; then the
+// whole key rests.
 func (l *Limiter) Rest(lane string, wait time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	b := l.keyBucket(lane)
+	b := l.models[lane]
 	if b == nil {
 		return
 	}
 	now := time.Now()
 	// Requests already in flight report the same limit, so count it once.
-	if !now.Before(b.blockedUntil) {
-		if now.Sub(b.blockedUntil) > time.Hour {
+	if !now.Before(b.limitedUntil) {
+		if now.Sub(b.limitedUntil) > time.Hour {
 			b.strikes = 0
 		}
 		b.strikes++
 	}
 	wait = max(wait, keyRests[min(max(b.strikes, 1), len(keyRests))-1])
-	if until := now.Add(wait); until.After(b.blockedUntil) {
-		b.blockedUntil = until
+	until := now.Add(wait)
+	b.limitedUntil = later(b.limitedUntil, until)
+	b.blockedUntil = later(b.blockedUntil, until)
+	if key := l.accounts[b.account]; key != nil {
+		for _, other := range l.models {
+			if other != b && other.account == b.account && now.Before(other.limitedUntil) {
+				key.blockedUntil = later(key.blockedUntil, until)
+				break
+			}
+		}
+	}
+	l.dispatch()
+}
+
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+// Open leaves out the lanes that are resting until after the given time, which a
+// request cannot wait for.
+func (l *Limiter) Open(lanes []string, by time.Time) (open []string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, lane := range lanes {
+		b := l.models[lane]
+		if b == nil || b.blockedUntil.After(by) {
+			continue
+		}
+		if a := l.accounts[b.account]; a != nil && a.blockedUntil.After(by) {
+			continue
+		}
+		open = append(open, lane)
+	}
+	return open
+}
+
+// Wake ends the rests of a model's lanes and their keys, or of all of them when
+// model is empty, so that the next request tries them.
+func (l *Limiter) Wake(model string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	wake := func(b *bucket) {
+		if b != nil {
+			b.blockedUntil, b.limitedUntil, b.heldUntil, b.strikes = time.Time{}, time.Time{}, time.Time{}, 0
+		}
+	}
+	for name, b := range l.models {
+		if m, _, _ := strings.Cut(name, laneSep); model == "" || m == model {
+			wake(b)
+			wake(l.accounts[b.account])
+		}
 	}
 	l.dispatch()
 }
@@ -241,11 +297,11 @@ func (l *Limiter) Full(lane string) (others bool) {
 	return false
 }
 
-// Recovered notes an answered request, so the key's next rest is short again.
+// Recovered notes an answered request, so the lane's next rest is short again.
 func (l *Limiter) Recovered(lane string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if b := l.keyBucket(lane); b != nil && !time.Now().Before(b.blockedUntil) {
+	if b := l.models[lane]; b != nil && !time.Now().Before(b.limitedUntil) {
 		b.strikes = 0
 	}
 }

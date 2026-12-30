@@ -131,6 +131,7 @@ tbody tr:last-child td{border-bottom:0}
 td button{margin:0 4px 4px 0;padding:2px 10px}
 .chain{display:flex;gap:4px;flex-wrap:wrap;align-items:center;min-width:220px}
 .chain .pill{white-space:normal}
+.chain .reason{flex-basis:100%}
 .stack{white-space:nowrap}
 .stack small{display:block}
 
@@ -159,7 +160,7 @@ td button{margin:0 4px 4px 0;padding:2px 10px}
   .cards tbody tr:last-child{border-bottom:0}
   .cards td{min-width:0;padding:0;border:0;overflow-wrap:anywhere}
   .cards td::before{content:attr(data-label);display:block;color:var(--ink2);font-size:12px}
-  .cards td[data-label="Route taken"]{grid-column:1/-1;order:1}
+  .cards td[data-label="Route taken"],.cards td[data-label="Model"]{grid-column:1/-1;order:1}
   .cards .chain{min-width:0}
   .cards .pill,.cards .stack{white-space:normal}
 }

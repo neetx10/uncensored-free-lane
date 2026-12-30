@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -135,10 +136,16 @@ func TestRotationMovesOnFromALimitedKey(t *testing.T) {
 	want(t, "answered by the other key", resp.StatusCode, 200)
 	want(t, "tried", f.used(), "main,k3")
 	f.chat("a")
+	want(t, "the limited key rests for that model", f.used(), "k3")
+	_, lanes, accounts := f.rt.limiter.Status()
+	want(t, "for at least 90s", lanes["a#k1"].BlockedSeconds >= 89, true)
+	want(t, "but not for the others yet", accounts["uncensoredlabs#k1"].BlockedSeconds, 0)
 	f.chat("b")
-	want(t, "the limited key rests", f.used(), "k3,k3")
-	_, _, accounts := f.rt.limiter.Status()
-	want(t, "for at least 90s", accounts["uncensoredlabs#k1"].BlockedSeconds >= 89, true)
+	want(t, "another model tries it", f.used(), "main,k3")
+	f.chat("c")
+	want(t, "refused twice, the whole key rests", f.used(), "k3")
+	_, _, accounts = f.rt.limiter.Status()
+	want(t, "the key", accounts["uncensoredlabs#k1"].BlockedSeconds >= 89, true)
 	want(t, "not a model failure", f.rt.health.Snapshot("a").Failures, 0)
 }
 
@@ -172,10 +179,12 @@ func TestRotationWhenEveryKeyIsLimited(t *testing.T) {
 	want(t, "each tried once", f.used(), "main,k3")
 	want(t, "without waiting", time.Since(start) < time.Second, true)
 
-	f = rotating(both(setup(t, answer)), uncensoredLabs, "k3")
+	shared := func(cfg *Config) { cfg.SharedLimit = true }
+	f = rotating(both(setup(t, answer, shared)), uncensoredLabs, "k3")
 	resp, _ = f.chat("auto-free")
 	want(t, "the other provider takes over", resp.StatusCode, 200)
-	want(t, "tried", f.sent(), "a:free,a:free,"+iwModel)
+	// Each key is refused on two models, which rests it: c is not asked.
+	want(t, "tried", f.sent(), "a:free,a:free,b:free,b:free,"+iwModel)
 }
 
 func TestRotationSkipsARejectedKey(t *testing.T) {
@@ -209,12 +218,13 @@ func TestKeyRestsGrow(t *testing.T) {
 		l.Rest("m#k", wait)
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		return time.Until(l.accounts["p#k"].blockedUntil).Round(time.Second)
+		return time.Until(l.models["m#k"].blockedUntil).Round(time.Second)
 	}
 	over := func() {
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		l.accounts["p#k"].blockedUntil = time.Now().Add(-time.Second)
+		l.models["m#k"].blockedUntil = time.Now().Add(-time.Second)
+		l.models["m#k"].limitedUntil = l.models["m#k"].blockedUntil
 	}
 	want(t, "first", rest(time.Second), 90*time.Second)
 	want(t, "a second reply to the same burst", rest(time.Second), 90*time.Second)
@@ -331,4 +341,54 @@ func TestLimitAtOnceIsForgotten(t *testing.T) {
 	want(t, "then tries more again", got, true)
 	a()
 	c()
+}
+
+func TestRestingKeysCanBeWoken(t *testing.T) {
+	l := NewLimiter(time.Minute, 5)
+	for _, lane := range []string{"m#k", "n#k", "o#k"} {
+		l.Ensure(lane, "p#k", 10, 2, 10, 2)
+	}
+	all := []string{"m#k", "n#k", "o#k"}
+	l.Rest("m#k", time.Hour)
+	want(t, "only that model", strings.Join(l.Open(all, time.Now()), " "), "n#k o#k")
+	want(t, "open again for one who can wait", len(l.Open(all, time.Now().Add(2*time.Hour))), 3)
+	l.Rest("n#k", time.Second)
+	want(t, "a second model rests the key", len(l.Open(all, time.Now())), 0)
+	l.Wake("m")
+	want(t, "waking a model frees it and its key", strings.Join(l.Open(all, time.Now()), " "), "m#k o#k")
+	l.Wake("")
+	want(t, "waking all", len(l.Open(all, time.Now())), 3)
+}
+
+// Waiting out a long rest would only time out, so the answer comes at once.
+func TestEverythingRestingAnswersAtOnce(t *testing.T) {
+	f := rotating(setup(t, func(w http.ResponseWriter, _ *http.Request, _ string, _ int) {
+		w.Header().Set("Retry-After", "1800")
+		w.WriteHeader(429)
+		io.WriteString(w, `{"error":{"code":"free_tier_rate_limit","message":"Hourly free limit reached."}}`)
+	}), uncensoredLabs, "k3")
+	f.chat("a")
+	first := f.records()[0].Attempts[0]
+	want(t, "the wait asked for is logged", first.RetryAfter, 1800)
+	want(t, "and the reason", first.Reason, "Hourly free limit reached.")
+	f.used()
+
+	start := time.Now()
+	resp, body := f.chat("a")
+	want(t, "status", resp.StatusCode, 429)
+	want(t, "code", strings.Contains(body, `"code":"keys_resting"`), true)
+	want(t, "at once", time.Since(start) < time.Second, true)
+	want(t, "says when", resp.Header.Get("Retry-After") != "", true)
+	want(t, "nothing sent", f.used(), "")
+
+	op := signIn(t, f, "op", Operator)
+	_, overview := op.call("GET", "/overview", "")
+	want(t, "the dashboard lists them "+overview, strings.Contains(overview, `"key":"k3","model":"a"`), true)
+	status, _ := op.call("POST", "/keys/wake", "{}")
+	want(t, "wake", status, 200)
+	f.chat("a")
+	want(t, "tried again", f.used(), "main,k3")
+
+	status, _ = signIn(t, f, "view", Viewer).call("POST", "/keys/wake", "{}")
+	want(t, "not for viewers", status, 403)
 }

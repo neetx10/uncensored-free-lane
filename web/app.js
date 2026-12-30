@@ -61,6 +61,7 @@ const copy = text => button("Copy", async ev => {
 const num = n => n.toLocaleString();
 const short = n => Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(n);
 const secs = ms => (ms / 1000).toFixed(1) + " s";
+const span = s => s < 90 ? s + " s" : s < 5400 ? Math.round(s / 60) + " min" : (s / 3600).toFixed(1) + " h";
 const plural = (n, word) => num(n) + " " + word + (n === 1 ? "" : "s");
 
 const panel = (title, ...kids) => el("section", { class: "panel" }, title && el("h2", null, title), kids);
@@ -126,6 +127,7 @@ function laneBoard(o, rows) {
     if (!m.has_key) return ["idle", "no key", false];
     if (p.daily_tokens && p.used_tokens >= p.daily_tokens) return ["warn", "used up today", false];
     if (m.cooldown_seconds) return ["bad", "cooling " + m.cooldown_seconds + " s", false];
+    if (m.resting_seconds) return ["warn", "resting " + span(m.resting_seconds), false];
     if (m.failures) return ["warn", "testing next", true];
     return ["good", "ready", true];
   };
@@ -245,6 +247,10 @@ const views = {
           stat("Errors today", num(o.today.errors)),
           stat("Tokens in", short(o.today.tokens_in)),
           stat("Tokens out", short(o.today.tokens_out)))),
+      o.resting.length > 0 && panel("Keys resting after a limit",
+        table(["Key", "Provider", "Model", "Tries again in"], o.resting.map(r => [r.key, r.provider, r.model, span(r.seconds)]), "cards"),
+        can("operator") && act("Try them now", "POST", "/keys/wake", {},
+          "The providers may have asked for these waits. Try every resting key now?")),
       lanes.board,
       el("div", { class: "grid" }, o.providers.map(providerCard)),
     ];
@@ -264,7 +270,10 @@ const views = {
         return [
           el("div", { class: "stack" }, at.toLocaleTimeString(), el("small", null, at.toLocaleDateString())), r.agent, r.requested,
           el("div", { class: "chain" }, (r.attempts || []).map((a, i) => [i > 0 && "→",
-            pill(a.result === "ok" ? "good" : "bad", a.model + (a.key ? " [" + a.key + "]" : "") + (a.result === "ok" ? "" : ": " + a.result) + " · " + secs(a.ms))])),
+            pill(a.result === "ok" ? "good" : "bad", a.model + (a.key ? " [" + a.key + "]" : "") + (a.result === "ok" ? "" : ": " + a.result) +
+              (a.retry_after_s ? " · asked to wait " + span(a.retry_after_s) : "") + " · " + secs(a.ms))]),
+          // What the provider said when it turned a key away, once each.
+          [...new Set((r.attempts || []).map(a => a.reason).filter(Boolean))].map(t => el("small", { class: "reason" }, t))),
           pill(r.status >= 400 ? "bad" : "good", r.status + " " + r.outcome),
           el("div", { class: "stack" }, num(r.tokens_in) + " / " + num(r.tokens_out), r.tokens_cached > 0 && el("small", null, num(r.tokens_cached) + " cached")),
           el("div", { class: "stack" }, secs(r.total_ms), r.wait_ms >= 100 && el("small", null, "waited " + secs(r.wait_ms))),

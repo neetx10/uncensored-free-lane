@@ -278,7 +278,7 @@ type failure struct {
 	body    []byte
 	code    string
 	drop    []string // models not to try again for this request
-	dropKey string   // or a key not to use again for it
+	dropKey string   // or a key, or one model on a key, not to use again for it
 }
 
 func (rt *Router) forward(w http.ResponseWriter, r *http.Request, agent string, st *State) {
@@ -365,17 +365,29 @@ func (rt *Router) forward(w http.ResponseWriter, r *http.Request, agent string, 
 		if len(candidates) == 0 {
 			break
 		}
-		pool := candidates
-		if !c.exact {
-			ready, cooling := rt.health.Order(candidates, sticky)
-			if pool = ready; len(pool) == 0 {
-				pool = cooling[:1] // all cooling down: the one due back soonest
-			}
-		}
 		if len(c.rec.Attempts) > 0 {
 			// Later waits are bounded by the time left, not the first queue limit.
 			if queueUntil = c.deadline.Add(-minAttempt); time.Now().After(queueUntil) {
 				break
+			}
+		}
+		// A model resting on every key past that time is not worth waiting for.
+		open := rt.limiter.Open(usable, queueUntil)
+		if len(open) == 0 {
+			if last == nil {
+				wait := rt.limiter.RetryAfter(usable)
+				setRetryAfter(w, wait)
+				c.rec.Status, c.rec.Outcome = http.StatusTooManyRequests, "keys_resting"
+				writeError(w, c.rec.Status, c.rec.Outcome, "Every free model is resting after a limit. Try again in "+wait.Round(time.Second).String()+".")
+				return
+			}
+			break
+		}
+		pool := slices.DeleteFunc(slices.Clone(candidates), func(m string) bool { return !hasLane(open, m) })
+		if !c.exact {
+			ready, cooling := rt.health.Order(pool, sticky)
+			if pool = ready; len(pool) == 0 {
+				pool = cooling[:1] // all cooling down: the one due back soonest
 			}
 		}
 		waitStart := time.Now()
@@ -796,6 +808,17 @@ func (rt *Router) refused(w http.ResponseWriter, c *call, lane string, provider 
 	f := &failure{status: resp.StatusCode, header: resp.Header, body: body, code: code}
 
 	model, keyID, _ := strings.Cut(lane, laneSep)
+	// For a turned-away key, the log also keeps what the provider said, which no
+	// prompt or reply is part of.
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests, http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden:
+		plain := note
+		note = func(status int, result string) {
+			plain(status, result)
+			a := &c.rec.Attempts[len(c.rec.Attempts)-1]
+			a.RetryAfter, a.Reason = askedWait(resp.Header), clip(e.Error.Message, 200)
+		}
+	}
 	switch status := resp.StatusCode; {
 	case code == "context_length_exceeded" && !c.exact:
 		// Our size estimate was too low for this model. One with more room may
@@ -835,10 +858,10 @@ func (rt *Router) refused(w http.ResponseWriter, c *call, lane string, provider 
 			return skip, f
 		}
 		if keyID != "" && !busy {
-			// Rest this key and try the next one. The rest outlasts the request,
-			// so there is no point in waiting for it.
+			// Rest this key for this model and try the next one. The rest outlasts
+			// the request, so there is no point in waiting for it.
 			rt.limiter.Rest(lane, retryAfter(resp.Header))
-			f.dropKey = keyID
+			f.dropKey = lane
 			return skip, f
 		}
 		rt.limiter.Block(lane, retryAfter(resp.Header), !busy)
@@ -898,6 +921,26 @@ func retryAfter(h http.Header) time.Duration {
 		return min(max(time.Until(t), time.Second), time.Hour)
 	}
 	return defaultPause
+}
+
+// askedWait is the provider's Retry-After in seconds, uncut, or 0 without one.
+func askedWait(h http.Header) int {
+	v := h.Get("Retry-After")
+	if s, err := strconv.Atoi(v); err == nil && s > 0 {
+		return s
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		return int(max(0, time.Until(t).Seconds()))
+	}
+	return 0
+}
+
+// clip shortens a message to at most n bytes of whole characters.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "")
 }
 
 func setRetryAfter(w http.ResponseWriter, d time.Duration) {

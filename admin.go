@@ -472,18 +472,58 @@ func (rt *Router) overview(c *adminContext) (any, error) {
 		}
 		return total
 	}
-	models := []map[string]any{}
+	// rest is how long a key cannot be used for a model. Pauses of a few seconds
+	// are not worth showing.
+	rest := func(model, provider, key string) int {
+		s := max(limits[scoped(model, key)].BlockedSeconds, accounts[scoped(provider, key)].BlockedSeconds)
+		if s <= 10 {
+			return 0
+		}
+		return s
+	}
+	label := func(provider, key string) string {
+		id := cmpOr(key, c.st.Active[provider])
+		if i := slices.IndexFunc(c.st.ProviderKeys, func(k ProviderKey) bool { return k.ID == id }); i >= 0 {
+			return c.st.ProviderKeys[i].Label
+		}
+		return ""
+	}
+	models, resting := []map[string]any{}, []map[string]any{}
 	for _, m := range rt.ordered(c.st) {
+		// The model itself rests only when every key does, until the first is back.
+		first, all := 0, true
+		for _, key := range keysFor(c.st, m.Provider) {
+			s := rest(m.ID, m.Provider, key)
+			if s == 0 {
+				all = false
+				continue
+			}
+			if first == 0 || s < first {
+				first = s
+			}
+			if accounts[scoped(m.Provider, key)].BlockedSeconds <= 10 { // not the whole key
+				resting = append(resting, map[string]any{"provider": m.Provider, "key": label(m.Provider, key), "model": m.ID, "seconds": s})
+			}
+		}
+		if !all {
+			first = 0
+		}
 		h := rt.health.Snapshot(m.ID)
 		models = append(models, map[string]any{
 			"id": m.ID, "provider": m.Provider, "enabled": !c.st.Disabled[m.ID],
 			"has_key": len(keysFor(c.st, m.Provider)) > 0, "context": m.Free.MaxContext,
 			"limits": sum(limits, m.ID, m.Provider), "failures": h.Failures, "last_error": h.LastError,
 			"cooldown_seconds": int(max(0, time.Until(h.Until)).Seconds()),
+			"resting_seconds":  first,
 		})
 	}
 	providers := []map[string]any{}
 	for _, p := range rt.catalog.list {
+		for _, key := range keysFor(c.st, p.ID) {
+			if s := accounts[scoped(p.ID, key)].BlockedSeconds; s > 10 {
+				resting = append(resting, map[string]any{"provider": p.ID, "key": label(p.ID, key), "model": "all models", "seconds": s})
+			}
+		}
 		active, keys := "", keysFor(c.st, p.ID)
 		for _, k := range c.st.ProviderKeys {
 			if k.ID == c.st.Active[p.ID] {
@@ -526,7 +566,7 @@ func (rt *Router) overview(c *adminContext) (any, error) {
 	}
 	return map[string]any{
 		"queued": waiting, "providers": providers, "models": models,
-		"agents": agents, "today": today, "models_updated": updated,
+		"agents": agents, "today": today, "models_updated": updated, "resting": resting,
 	}, nil
 }
 
@@ -606,12 +646,18 @@ func (rt *Router) agentRoutes(handle handleFunc) {
 }
 
 func (rt *Router) modelRoutes(handle handleFunc) {
+	handle("POST /keys/wake", Operator, func(c *adminContext) (any, error) {
+		rt.limiter.Wake("")
+		rt.audit.Write(Audit{time.Now(), c.user, "woke resting keys", ""})
+		return nil, nil
+	})
 	handle("POST /models/reset", Operator, func(c *adminContext) (any, error) {
 		var in struct{ ID string }
 		if !readInput(c.w, c.r, &in) || !nameOK(in.ID) {
 			return nil, bad("invalid model")
 		}
 		rt.health.Reset(in.ID)
+		rt.limiter.Wake(in.ID)
 		rt.audit.Write(Audit{time.Now(), c.user, "reset cooldown", in.ID})
 		return nil, nil
 	})
