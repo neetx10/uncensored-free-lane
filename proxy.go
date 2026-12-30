@@ -860,7 +860,13 @@ func (rt *Router) refused(w http.ResponseWriter, c *call, lane string, provider 
 		if keyID != "" && !busy {
 			// Rest this key for this model and try the next one. The rest outlasts
 			// the request, so there is no point in waiting for it.
-			rt.limiter.Rest(lane, retryAfter(resp.Header))
+			// UncensoredLabs names the model when the limit is that model's: "50
+			// requests/24h on <model>". The key's other models then have their own.
+			if strings.Contains(e.Error.Message, model) {
+				rt.limiter.RestModel(lane, retryAfter(resp.Header))
+			} else {
+				rt.limiter.Rest(lane, retryAfter(resp.Header))
+			}
 			f.dropKey = lane
 			return skip, f
 		}

@@ -392,3 +392,20 @@ func TestEverythingRestingAnswersAtOnce(t *testing.T) {
 	status, _ = signIn(t, f, "view", Viewer).call("POST", "/keys/wake", "{}")
 	want(t, "not for viewers", status, 403)
 }
+
+// A daily limit that names its model leaves the key's other models in use.
+func TestAModelsOwnLimitDoesNotRestTheKey(t *testing.T) {
+	f := rotating(setup(t, func(w http.ResponseWriter, _ *http.Request, m string, _ int) {
+		if m == "c" {
+			ok(w)
+			return
+		}
+		w.WriteHeader(429)
+		io.WriteString(w, `{"error":{"code":"free_tier_rate_limit","message":"Daily free mode limit reached (50 requests/24h on `+m+`)."}}`)
+	}, func(cfg *Config) { cfg.SharedLimit = true }), uncensoredLabs, "k3")
+	f.chat("a")
+	f.chat("b")
+	f.used()
+	resp, _ := f.chat("c")
+	want(t, "c still has its own allowance", resp.StatusCode, 200)
+}

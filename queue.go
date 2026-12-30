@@ -192,10 +192,15 @@ func (l *Limiter) keyBucket(lane string) *bucket {
 
 // Rest pauses a rotating key's use of one model after the provider said it has
 // sent too much: at least as long as the provider asks, and longer each time it
-// happens again. Providers do not say whether they count by model or by key, so
-// the key's other models carry on until one of them is refused too; then the
+// happens again. When the provider did not say whether it counts by model or by
+// key, the key's other models carry on until one of them is refused too; then the
 // whole key rests.
-func (l *Limiter) Rest(lane string, wait time.Duration) {
+func (l *Limiter) Rest(lane string, wait time.Duration) { l.rest(lane, wait, true) }
+
+// RestModel is Rest for a limit the provider says is this model's alone.
+func (l *Limiter) RestModel(lane string, wait time.Duration) { l.rest(lane, wait, false) }
+
+func (l *Limiter) rest(lane string, wait time.Duration, mayBeKeyWide bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	b := l.models[lane]
@@ -214,7 +219,7 @@ func (l *Limiter) Rest(lane string, wait time.Duration) {
 	until := now.Add(wait)
 	b.limitedUntil = later(b.limitedUntil, until)
 	b.blockedUntil = later(b.blockedUntil, until)
-	if key := l.accounts[b.account]; key != nil {
+	if key := l.accounts[b.account]; key != nil && mayBeKeyWide {
 		for _, other := range l.models {
 			if other != b && other.account == b.account && now.Before(other.limitedUntil) {
 				key.blockedUntil = later(key.blockedUntil, until)
