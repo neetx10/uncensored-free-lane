@@ -186,6 +186,9 @@ func (rt *Router) Handler() http.Handler {
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Cache-Control", "no-cache")
 		if r.URL.Path == "/" {
+			// no-transform keeps Cloudflare from adding its analytics script, which
+			// the security policy above would block.
+			h.Set("Cache-Control", "no-cache, no-transform")
 			http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(page))
 			return
 		}
