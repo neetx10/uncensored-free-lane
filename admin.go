@@ -651,6 +651,7 @@ func (rt *Router) agentRoutes(handle handleFunc) {
 func (rt *Router) modelRoutes(handle handleFunc) {
 	handle("POST /keys/wake", Operator, func(c *adminContext) (any, error) {
 		rt.limiter.Wake("")
+		rt.proxyDown.Clear()
 		rt.audit.Write(Audit{time.Now(), c.user, "woke resting keys", ""})
 		return nil, nil
 	})
@@ -661,6 +662,7 @@ func (rt *Router) modelRoutes(handle handleFunc) {
 		}
 		rt.health.Reset(in.ID)
 		rt.limiter.Wake(in.ID)
+		rt.proxyDown.Clear()
 		rt.audit.Write(Audit{time.Now(), c.user, "reset cooldown", in.ID})
 		return nil, nil
 	})
@@ -713,6 +715,7 @@ const maxKeys = 20 // per provider
 const maxHourlyLimit = 100000
 
 func (rt *Router) keyRoutes(handle handleFunc) {
+	proxyTestSlots := make(chan struct{}, 4)
 	handle("GET /keys", Admin, func(c *adminContext) (any, error) {
 		out := []map[string]any{}
 		for _, k := range c.st.ProviderKeys {
@@ -749,6 +752,15 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 		// Replies from such a provider do not say whether they were free.
 		if p.tierHeader == "" && !in.FreeOnly {
 			return nil, bad("confirm that this key cannot spend money: see the note under the form")
+		}
+		have := 0
+		for _, k := range c.st.ProviderKeys {
+			if k.Provider == p.ID {
+				have++
+			}
+		}
+		if have >= maxKeys {
+			return nil, bad("that provider already has " + strconv.Itoa(maxKeys) + " keys")
 		}
 		if err := rt.catalog.CheckKey(c.r.Context(), p, in.Key, proxy); err != nil {
 			return nil, bad(err.Error())
@@ -824,6 +836,12 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 		if proxy == nil {
 			return nil, bad("enter a proxy URL to test")
 		}
+		select {
+		case proxyTestSlots <- struct{}{}:
+			defer func() { <-proxyTestSlots }()
+		default:
+			return nil, httpError{http.StatusTooManyRequests, "too many proxy tests running; try again shortly"}
+		}
 		status, ms, err := rt.catalog.TestProxy(c.r.Context(), p, proxy)
 		if err != nil {
 			return nil, bad(err.Error())
@@ -847,14 +865,19 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 			return nil, bad(err.Error())
 		}
 		proxyHost := maskProxyURL(proxy)
-		action, target := "cleared provider key proxy", c.st.ProviderKeys[i].Label
+		action := "cleared provider key proxy"
 		if proxy != nil {
-			action, target = "set provider key proxy", c.st.ProviderKeys[i].Label+" -> "+proxyHost
+			action = "set provider key proxy"
 		}
-		err = rt.change(c, action, target, func(st *State) error {
+		target := ""
+		err = rt.store.Update(func(st *State) error {
 			i := find(st, id)
 			if i < 0 {
 				return missing("key")
+			}
+			target = st.ProviderKeys[i].Label
+			if proxy != nil {
+				target += " -> " + proxyHost
 			}
 			st.ProviderKeys[i].ProxyHost = proxyHost
 			if proxy != nil {
@@ -867,6 +890,7 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 		if err != nil {
 			return nil, err
 		}
+		rt.audit.Write(Audit{time.Now(), c.user, action, target})
 		return map[string]any{"proxy": proxyHost}, nil
 	})
 	handle("POST /keys/rotation", Admin, func(c *adminContext) (any, error) {

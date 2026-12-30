@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"math"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strconv"
@@ -28,6 +31,7 @@ const (
 	minAttempt   = 5 * time.Second // not worth starting another with less
 	rateWindow   = 61 * time.Second
 	badKeyRest   = 5 * time.Minute // a rotating key the provider rejected
+	proxyRest    = time.Minute     // how long requests avoid a key whose proxy failed
 )
 
 // The order auto-free tries models in until an admin changes it.
@@ -62,20 +66,22 @@ func DefaultConfig() Config {
 }
 
 type Router struct {
-	cfg      Config
-	store    *Store
-	vault    *Vault
-	catalog  *Catalog
-	quota    *Quota
-	limiter  *Limiter
-	health   *Health
-	guard    *Guard
-	usage    *Usage
-	requests *Log
-	audit    *Log
-	sessions *Sessions
-	setup    setupGate
-	held     atomic.Int64 // bytes of request bodies in memory
+	cfg        Config
+	store      *Store
+	vault      *Vault
+	catalog    *Catalog
+	quota      *Quota
+	limiter    *Limiter
+	health     *Health
+	guard      *Guard
+	usage      *Usage
+	requests   *Log
+	audit      *Log
+	sessions   *Sessions
+	setup      setupGate
+	held       atomic.Int64 // bytes of request bodies in memory
+	refreshing atomic.Bool  // deduplicates 404-triggered model refreshes
+	proxyDown  sync.Map     // keyProxy → time.Time until which it rests
 }
 
 // models returns the free models an agent may use, in the admin's order.
@@ -137,7 +143,7 @@ func (rt *Router) agentAuth(next func(http.ResponseWriter, *http.Request, string
 		if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && token != "" {
 			hash := hashToken(token)
 			for name, a := range st.Agents {
-				if a.KeyHash == hash {
+				if subtle.ConstantTimeCompare([]byte(a.KeyHash), []byte(hash)) == 1 {
 					next(w, r, name, st)
 					return
 				}
@@ -373,7 +379,7 @@ func (rt *Router) forward(w http.ResponseWriter, r *http.Request, agent string, 
 			}
 		}
 		// A model resting on every key past that time is not worth waiting for.
-		open := rt.limiter.Open(usable, queueUntil)
+		open := rt.proxyUp(st, rt.limiter.Open(usable, queueUntil))
 		if len(open) == 0 {
 			if last == nil {
 				wait := rt.limiter.RetryAfter(usable)
@@ -393,7 +399,7 @@ func (rt *Router) forward(w http.ResponseWriter, r *http.Request, agent string, 
 		}
 		waitStart := time.Now()
 		ctx, cancel := context.WithDeadline(r.Context(), queueUntil)
-		lanes := rt.lanes(st, pool, req, badKeys)
+		lanes := rt.proxyUp(st, rt.lanes(st, pool, req, badKeys))
 		lane, release, err := rt.limiter.Acquire(ctx, agent, lanes, len(c.rec.Attempts) > 0)
 		cancel()
 		c.rec.WaitMS += time.Since(waitStart).Milliseconds()
@@ -508,6 +514,37 @@ func (rt *Router) providerKey(st *State, provider, id string) (secret, label str
 		}
 	}
 	return secret, label, proxy, nil
+}
+
+// keyProxy identifies the saved proxy of a key, or with "" of the provider's
+// active key, and is "" without one. Saving a proxy again changes it, so a
+// corrected proxy is used at once.
+func keyProxy(st *State, provider, key string) string {
+	key = cmpOr(key, st.Active[provider])
+	i := slices.IndexFunc(st.ProviderKeys, func(k ProviderKey) bool { return k.ID == key })
+	if i < 0 {
+		return ""
+	}
+	return string(st.ProviderKeys[i].ProxyCipher)
+}
+
+// proxyUp leaves out the lanes whose proxy failed a moment ago, unless that
+// would leave none: with nothing else to use, they are still tried.
+func (rt *Router) proxyUp(st *State, lanes []string) []string {
+	free, _ := rt.catalog.Free()
+	up := slices.DeleteFunc(slices.Clone(lanes), func(lane string) bool {
+		model, key, _ := strings.Cut(lane, laneSep)
+		i := slices.IndexFunc(free, func(m Model) bool { return m.ID == model })
+		if i < 0 {
+			return false
+		}
+		until, ok := rt.proxyDown.Load(keyProxy(st, free[i].Provider, key))
+		return ok && time.Now().Before(until.(time.Time))
+	})
+	if len(up) == 0 {
+		return lanes
+	}
+	return up
 }
 
 // estimate is a request's likely cost against a daily allowance.
@@ -640,10 +677,23 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 		slog.Error("provider key", "provider", provider.ID, "err", err)
 		rt.health.Abandon(model)
 		note(500, "key unreadable")
-		return skip, &failure{status: http.StatusInternalServerError, code: "key_unreadable", drop: siblings}
+		f := &failure{status: http.StatusInternalServerError, code: "key_unreadable", drop: siblings}
+		if keyID != "" {
+			f.drop, f.dropKey = nil, keyID
+		}
+		return skip, f
 	}
 
-	ctx, cancel := context.WithCancel(withProxy(r.Context(), proxy))
+	var connected, reused atomic.Bool
+	var handshakes atomic.Int32
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			connected.Store(true)
+			reused.Store(info.Reused)
+		},
+		TLSHandshakeStart: func() { handshakes.Add(1) },
+	}
+	ctx, cancel := context.WithCancel(httptrace.WithClientTrace(withProxy(r.Context(), proxy), trace))
 	defer cancel()
 	limit := rt.cfg.NonStreamLimit
 	if c.Stream {
@@ -653,15 +703,22 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 	timer := time.AfterFunc(min(limit, time.Until(c.deadline)), func() { timedOut.Store(true); cancel() })
 	defer timer.Stop()
 
-	body, length := c.Body(model+provider.suffix, maxOutput)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, provider.base+c.Path, body)
+	newRequest := func() (*http.Request, error) {
+		body, length := c.Body(model+provider.suffix, maxOutput)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, provider.base+c.Path, body)
+		if err != nil {
+			return nil, err
+		}
+		req.ContentLength = length
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	}
+	req, err := newRequest()
 	if err != nil {
 		note(500, "bad request to provider")
 		return failed, &failure{status: http.StatusInternalServerError, code: "internal_error"}
 	}
-	req.ContentLength = length
-	req.Header.Set("Authorization", "Bearer "+key)
-	req.Header.Set("Content-Type", "application/json")
 
 	proxyReason := func(msg string) string {
 		if proxy == nil {
@@ -675,20 +732,22 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 			c.rec.Attempts[len(c.rec.Attempts)-1].Reason = reason
 		}
 	}
-	// A broken per-key proxy never falls back to direct. While rotating, pause
-	// this key briefly and let another key serve the same model.
+	// A broken per-key proxy never falls back to direct and is not a model fault.
+	// Later requests use other keys or providers first for a while. While rotating,
+	// also pause this key briefly and let another key serve the same model.
 	proxyFailed := func(msg string) (verdict, *failure) {
 		reason := proxyReason(msg)
 		slog.Warn("provider proxy failed", "model", model, "key", cmpOr(keyLabel, "active"), "proxy", maskProxyURL(proxy), "err", msg)
+		rt.health.Abandon(model)
+		noteReason(http.StatusBadGateway, "proxy_failed", reason)
+		if id := keyProxy(c.st, provider.ID, keyID); id != "" {
+			rt.proxyDown.Store(id, time.Now().Add(proxyRest))
+		}
 		if keyID != "" {
-			rt.health.Abandon(model)
 			rt.limiter.Block(lane, defaultPause, true)
-			noteReason(http.StatusBadGateway, "proxy_failed", reason)
 			return skip, &failure{status: http.StatusBadGateway, code: "proxy_failed", dropKey: keyID}
 		}
-		v, f := fail(http.StatusBadGateway, "proxy_failed", 0, nil)
-		c.rec.Attempts[len(c.rec.Attempts)-1].Reason = reason
-		return v, f
+		return skip, &failure{status: http.StatusBadGateway, code: "proxy_failed", drop: siblings}
 	}
 	// Free requests are not charged, so trying another model is always safe.
 	transportFailure := func(err error) (verdict, *failure) {
@@ -716,16 +775,30 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 	spent := guess // kept when the real number is unknown
 	defer func() { settle(spent) }()
 	resp, err := rt.catalog.client.Do(req)
+	// A kept connection may have died since, at the proxy's end or the
+	// provider's. Trying once on a new one tells which; free requests cost nothing.
+	if err != nil && proxy != nil && reused.Load() && r.Context().Err() == nil && !timedOut.Load() {
+		rt.catalog.client.CloseIdleConnections()
+		connected.Store(false)
+		handshakes.Store(0)
+		if req, err = newRequest(); err == nil {
+			resp, err = rt.catalog.client.Do(req)
+		}
+	}
 	if err != nil {
 		spent = 0
-		if proxy != nil && r.Context().Err() == nil && !timedOut.Load() {
-			return proxyFailed(redactProxyErr(err, proxy))
+		if proxy != nil && r.Context().Err() == nil && !connected.Load() && !pastProxy(err, proxy, req, handshakes.Load()) {
+			msg := redactProxyErr(err, proxy)
+			if timedOut.Load() {
+				msg = "timed out"
+			}
+			return proxyFailed(msg)
 		}
 		return transportFailure(err)
 	}
 	defer resp.Body.Close()
 
-	if proxy != nil && resp.StatusCode == http.StatusProxyAuthRequired {
+	if proxy != nil && strings.HasPrefix(provider.base, "http://") && resp.StatusCode == http.StatusProxyAuthRequired {
 		settle(0)
 		return proxyFailed("rejected credentials (407)")
 	}
@@ -831,6 +904,22 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 		panic(http.ErrAbortHandler)
 	}
 	return answered, nil
+}
+
+// pastProxy reports whether a failed request had already got through the proxy's
+// tunnel, which makes the failure the provider's: the handshake with the
+// provider had begun (the second one, when the proxy itself speaks TLS). A
+// certificate that does not verify still counts against the proxy, which may be
+// intercepting.
+func pastProxy(err error, proxy *url.URL, req *http.Request, handshakes int32) bool {
+	var cert *tls.CertificateVerificationError
+	if req == nil || req.URL.Scheme != "https" || errors.As(err, &cert) {
+		return false
+	}
+	if proxy.Scheme == "https" {
+		return handshakes >= 2
+	}
+	return handshakes >= 1
 }
 
 // noRoomierThan lists the models whose context is no larger than the given one's.
@@ -950,11 +1039,14 @@ func (rt *Router) refused(w http.ResponseWriter, c *call, lane string, provider 
 		}
 		return skip, f
 	case status == http.StatusNotFound:
-		go func() {
-			if err := rt.Refresh(context.Background()); err != nil {
-				slog.Warn("model list refresh failed", "err", err)
-			}
-		}()
+		if rt.refreshing.CompareAndSwap(false, true) {
+			go func() {
+				defer rt.refreshing.Store(false)
+				if err := rt.Refresh(context.Background()); err != nil {
+					slog.Warn("model list refresh failed", "err", err)
+				}
+			}()
+		}
 		return fail(status, code, 0, f)
 	case status >= 500 || status == http.StatusRequestTimeout:
 		var wait time.Duration

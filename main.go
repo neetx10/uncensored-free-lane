@@ -181,6 +181,28 @@ func masterKey() (string, error) {
 	return "", errors.New("set FREELANE_MASTER_KEY (create one with: freelane genkey)")
 }
 
+// checkStoredKeys stops the start, not the first request, if the master key is
+// wrong. A saved proxy URL that no longer parses affects only its own key, so it
+// is reported and the dashboard stays available to fix it.
+func checkStoredKeys(vault *Vault, keys []ProviderKey) error {
+	for _, k := range keys {
+		if _, err := vault.Open(k.ID, k.Cipher); err != nil {
+			return err
+		}
+		if len(k.ProxyCipher) == 0 {
+			continue
+		}
+		raw, err := vault.Open(k.ID+":proxy", k.ProxyCipher)
+		if err != nil {
+			return err
+		}
+		if _, err := parseProxyURL(raw); err != nil {
+			slog.Warn("saved proxy URL is not usable; set it again under Provider keys", "provider", k.Provider, "key", k.Label, "err", err)
+		}
+	}
+	return nil
+}
+
 // releaseMemory hands memory left over from large requests back to the system.
 func releaseMemory() {
 	var m runtime.MemStats
@@ -231,16 +253,8 @@ func serve() error {
 	if err != nil {
 		return err
 	}
-	// Stop now, not on the first request, if the master key is wrong.
-	for _, k := range st.ProviderKeys {
-		if _, err := vault.Open(k.ID, k.Cipher); err != nil {
-			return err
-		}
-		if len(k.ProxyCipher) > 0 {
-			if _, err := vault.Open(k.ID+":proxy", k.ProxyCipher); err != nil {
-				return err
-			}
-		}
+	if err := checkStoredKeys(vault, st.ProviderKeys); err != nil {
+		return err
 	}
 	if len(st.Users) == 0 {
 		slog.Warn("first-time setup: open the dashboard and enter this one-time code", "code", rt.OpenSetup())

@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const (
@@ -82,7 +84,7 @@ func parseProxyURL(raw string) (*url.URL, error) {
 		return nil, errors.New("the proxy URL is too long")
 	}
 	for _, c := range raw {
-		if c <= 0x20 || c == 0x7f {
+		if unicode.IsControl(c) || unicode.IsSpace(c) {
 			return nil, errors.New("the proxy URL must not contain spaces or control characters")
 		}
 	}
@@ -99,10 +101,22 @@ func parseProxyURL(raw string) (*url.URL, error) {
 	if u.Hostname() == "" {
 		return nil, errors.New("the proxy URL needs a host")
 	}
+	if strings.HasSuffix(u.Host, ":") {
+		return nil, errors.New("the proxy port must be between 1 and 65535")
+	}
 	if port := u.Port(); port != "" {
 		n, err := strconv.Atoi(port)
 		if err != nil || n < 1 || n > 65535 {
 			return nil, errors.New("the proxy port must be between 1 and 65535")
+		}
+	}
+	u.Host = strings.ToLower(u.Host)
+	if (u.Scheme == "socks5" || u.Scheme == "socks5h") && u.User != nil {
+		if len(u.User.Username()) > 255 {
+			return nil, errors.New("the SOCKS5 username must be 255 bytes or fewer")
+		}
+		if p, ok := u.User.Password(); ok && len(p) > 255 {
+			return nil, errors.New("the SOCKS5 password must be 255 bytes or fewer")
 		}
 	}
 	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
@@ -129,26 +143,45 @@ func redactProxyErr(err error, proxy *url.URL) string {
 	if proxy == nil || proxy.User == nil {
 		return s
 	}
-	if full := proxy.User.String(); full != "" {
-		s = strings.ReplaceAll(s, full, "***")
-	}
-	if u := proxy.User.Username(); u != "" {
-		s = strings.ReplaceAll(s, url.QueryEscape(u), "***")
-		s = strings.ReplaceAll(s, url.PathEscape(u), "***")
-		if len(u) >= 4 {
-			s = strings.ReplaceAll(s, u, "***")
-		} else {
-			s = strings.ReplaceAll(s, u+"@", "***@")
+	u := proxy.User.Username()
+	p, hasPass := proxy.User.Password()
+	var secrets []string
+	if hasPass {
+		secrets = append(secrets, base64.StdEncoding.EncodeToString([]byte(u+":"+p)))
+		if p != "" {
+			secrets = append(secrets, proxy.User.String())
+			if u != "" {
+				secrets = append(secrets, u+":"+p, url.QueryEscape(u)+":"+url.QueryEscape(p), url.PathEscape(u)+":"+url.PathEscape(p))
+			}
 		}
 	}
-	if p, ok := proxy.User.Password(); ok && p != "" {
-		s = strings.ReplaceAll(s, url.QueryEscape(p), "***")
-		s = strings.ReplaceAll(s, url.PathEscape(p), "***")
-		if len(p) >= 4 {
-			s = strings.ReplaceAll(s, p, "***")
-		} else {
-			s = strings.ReplaceAll(s, ":"+p+"@", ":***@")
+	// A short name or password would also match ordinary text, such as ":" in an
+	// address. It is replaced on its own only when escaping changed it, or for a
+	// password of 3 with punctuation in it.
+	for _, v := range []string{u, p} {
+		for _, escaped := range []string{url.QueryEscape(v), url.PathEscape(v)} {
+			if escaped != v {
+				secrets = append(secrets, escaped)
+			}
 		}
+	}
+	if len(u) >= 4 {
+		secrets = append(secrets, u)
+	}
+	if len(p) >= 4 || len(p) == 3 && url.QueryEscape(p) != p {
+		secrets = append(secrets, p)
+	}
+	// Longest first, so that a name inside the password does not leave the rest.
+	slices.SortStableFunc(secrets, func(a, b string) int { return len(b) - len(a) })
+	for _, secret := range secrets {
+		s = strings.ReplaceAll(s, secret, "***")
+	}
+	// Where a short one stands in a URL, it is replaced too.
+	if u != "" {
+		s = strings.ReplaceAll(s, u+"@", "***@")
+	}
+	if p != "" {
+		s = strings.ReplaceAll(s, ":"+p+"@", ":***@")
 	}
 	return s
 }
@@ -332,9 +365,15 @@ func (c *Catalog) CheckKey(ctx context.Context, p *Provider, key string, proxy *
 	req.Header.Set("Authorization", "Bearer "+key)
 	resp, err := c.client.Do(req)
 	if err != nil {
+		if proxy != nil { // most likely a mistyped proxy, which would go unnoticed
+			return errors.New("could not check the key through the proxy: " + redactProxyErr(err, proxy))
+		}
 		return nil // cannot check now; a bad key will show up on first use
 	}
 	defer resp.Body.Close()
+	if proxy != nil && req.URL.Scheme == "http" && resp.StatusCode == http.StatusProxyAuthRequired {
+		return errors.New("the proxy rejected its username or password (407)")
+	}
 	if slices.Contains(p.rejected, resp.StatusCode) {
 		return errors.New("the provider rejected this key")
 	}
