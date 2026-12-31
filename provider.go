@@ -61,6 +61,7 @@ type Model struct {
 	Classification string    `json:"classification"`
 	Capabilities   []string  `json:"capabilities"`
 	Free           *FreeTier `json:"free_tier"`
+	small          bool      // left out of the limits auto-free advertises
 }
 
 // UpstreamID returns the model ID sent to the provider (without Provider.suffix).
@@ -93,6 +94,7 @@ type Provider struct {
 	confirmText    string          // spend-safety confirmation prompt when tierHeader is empty
 	signupURL      string          // official signup / console URL for obtaining API keys
 	fixed          []Model
+	discover       func(entry []byte) (Model, bool) // instead of fixed: picks models out of the list
 
 	mu   sync.RWMutex
 	free []Model // replaced, never modified
@@ -317,25 +319,10 @@ func NewCatalog(cfg Config) *Catalog {
 			allowFields: infronAllowedFields,
 			balancePath: "/balance",
 			signupURL:   "https://infron.ai/sign-up",
-			limitNote:   strconv.Itoa(cfg.InfronDailyReqs) + " req/UTC day per team · 262K–1M ctx · ZDR · $5 unused balance required",
-			note:        "Requires keeping a $5 minimum team balance (eligibility check only; :free calls cost $0/M and do not spend it). auto-free uses it in your model order. Keys of one team share the 1,000/day limit (counted per provider). Always requests :free variants and strips non-function tools and extra paid fields. freelane stops Infron if a reply reports a charge or the account balance falls; also turn off Auto Top Up in Infron's billing page. /v1/models rejects invalid keys (401).",
+			limitNote:   strconv.Itoa(cfg.InfronDailyReqs) + " req/UTC day per team · free uncensored and abliterated models · ZDR · $5 unused balance required",
+			note:        "Requires keeping a $5 minimum team balance (eligibility check only; :free calls cost $0/M and do not spend it). Models come from Infron's list as it changes: only :free ones priced at zero, with zero data retention and named uncensored or abliterated. New ones join at the end of your model order. Keys of one team share the 1,000/day limit (counted per provider). Always requests :free variants and strips non-function tools and extra paid fields. freelane stops Infron if a reply reports a charge or the account balance falls; also turn off Auto Top Up in Infron's billing page. /v1/models rejects invalid keys (401).",
 			confirmText: "Infron requires keeping a $5 minimum balance to unlock :free models (not spent by :free requests). Confirm you understand this eligibility rule and that paid un-suffixed models are not used.",
-			fixed: []Model{
-				{
-					ID: "infron/z-ai/glm-5.3-flash-abliterated", upstreamID: "z-ai/glm-5.3-flash-abliterated",
-					Provider: infron, OwnedBy: "Z.AI",
-					Name: "GLM 5.3 Flash Abliterated (Infron)", Classification: "abliterated",
-					Capabilities: []string{"text", "streaming", "tools"},
-					Free:         &FreeTier{RPM: 20, Concurrency: 2, MaxContext: 1_048_576, MaxOutput: 131_072},
-				},
-				{
-					ID: "infron/qwen/qwen4-35b-a3b-uncensored", upstreamID: "qwen/qwen4-35b-a3b-uncensored",
-					Provider: infron, OwnedBy: "Qwen",
-					Name: "Qwen4 35B A3B Uncensored (Infron)", Classification: "uncensored",
-					Capabilities: []string{"text", "streaming", "tools", "images"},
-					Free:         &FreeTier{RPM: 20, Concurrency: 2, MaxContext: 262_144, MaxOutput: 262_144},
-				},
-			},
+			discover:    infronModel,
 		},
 		{
 			// Public /models does not mark free models and returns 200 without auth.
@@ -517,6 +504,26 @@ func (p *Provider) load(ctx context.Context, client *http.Client) ([]Model, erro
 	}
 	body := json.NewDecoder(io.LimitReader(resp.Body, 4<<20))
 	empty := errors.New("model list was empty")
+	if p.discover != nil {
+		// Each entry is read by itself, so an odd one costs only itself.
+		var list struct {
+			Data []json.RawMessage `json:"data"`
+		}
+		if err := body.Decode(&list); err != nil {
+			return nil, err
+		}
+		if len(list.Data) == 0 {
+			return nil, empty
+		}
+		var out []Model
+		for _, entry := range list.Data {
+			if m, ok := p.discover(entry); ok && !slices.ContainsFunc(out, func(o Model) bool { return o.ID == m.ID }) {
+				out = append(out, m)
+			}
+		}
+		slices.SortFunc(out, func(a, b Model) int { return strings.Compare(a.ID, b.ID) })
+		return out, nil
+	}
 	if p.fixed != nil {
 		// Only the IDs matter for a built-in list, and each provider describes
 		// the rest of a model in its own way.

@@ -39,7 +39,13 @@ type fixture struct {
 	keys []string // which key each provider request carried
 	last map[string]any
 
-	balance string // Infron's reply to a balance request, if not $5
+	balance    string // Infron's reply to a balance request, if not $5
+	infronList string // entries of Infron's model list, if not the usual ones
+}
+
+// infronEntry is a free, private model as Infron's list gives it.
+func infronEntry(id string, context, output int) string {
+	return fmt.Sprintf(`{"id":%q,"context_length":%d,"max_output_tokens":%d,"min_prompt_price":0,"min_completion_price":0,"deprecated":false,"is_display_only":false,"supports_function_calling":true,"supports_streaming":true,"output_modalities":["text"],"providers":[{"prompt_price":0,"completion_price":0,"cache_read_price":0,"is_zdr":true,"data_collection_policy":"deny"}]}`, id, context, output)
 }
 
 func (f *fixture) sent() string {
@@ -100,7 +106,14 @@ func setup(t *testing.T, answer reply, change ...func(*Config)) *fixture {
 				w.WriteHeader(401)
 				return
 			}
-			io.WriteString(w, `{"data":[{"id":"z-ai/glm-5.3-flash-abliterated:free"},{"id":"z-ai/glm-5.3-flash-abliterated"},{"id":"qwen/qwen4-35b-a3b-uncensored:free"},{"id":"qwen/qwen4-35b-a3b-cyber:free"}]}`)
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			io.WriteString(w, `{"data":[`+cmpOr(f.infronList, strings.Join([]string{
+				infronEntry("z-ai/glm-5.3-flash-abliterated:free", 1_048_576, 131_072),
+				infronEntry("z-ai/glm-5.3-flash-abliterated", 1_048_576, 16_384),
+				infronEntry("qwen/qwen4-35b-a3b-uncensored:free", 262_144, 262_144),
+				infronEntry("qwen/qwen4-35b-a3b-cyber:free", 1_048_576, 131_072),
+			}, ","))+`]}`)
 			return
 		case "/ifr/v1/balance":
 			if r.Header.Get("Authorization") != "Bearer "+infronKey {

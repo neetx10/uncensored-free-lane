@@ -582,3 +582,60 @@ func TestInfronBalanceWatch(t *testing.T) {
 	stop, _, _ = check(`{"credit_balance":7.499765}`)
 	want(t, "same balance after a restart", stop, "")
 }
+
+func TestInfronModelsFollowItsList(t *testing.T) {
+	f := setup(t, always)
+	addProviderKey(f, infron, "ik1", infronKey)
+	listed := func(entries ...string) string {
+		t.Helper()
+		f.mu.Lock()
+		f.infronList = strings.Join(entries, ",")
+		f.mu.Unlock()
+		if err := f.rt.Refresh(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		free, _ := f.rt.catalog.Free()
+		for _, m := range free {
+			if m.Provider == infron {
+				ids = append(ids, m.ID)
+			}
+		}
+		return strings.Join(ids, ",")
+	}
+	good := func(id string) string { return infronEntry(id, 200_000, 65_536) }
+	changed := func(id, old, new string) string { return strings.Replace(good(id), old, new, 1) }
+
+	want(t, "the usual list", listed(good("z-ai/glm-5.3-flash-abliterated:free")), "infron/z-ai/glm-5.3-flash-abliterated")
+	want(t, "a successor replaces it", listed(good("z-ai/glm-5.4-uncensored:free")), "infron/z-ai/glm-5.4-uncensored")
+	resp, _ := f.chat("infron/z-ai/glm-5.4-uncensored:free")
+	want(t, "new model works", resp.StatusCode, 200)
+	want(t, "sent with :free", f.sent(), "z-ai/glm-5.4-uncensored:free")
+	resp, _ = f.chat(ifGlm)
+	want(t, "dropped model is refused", resp.StatusCode, 400)
+
+	want(t, "nothing that may cost, keep data or refuse", listed(
+		good("a/x-uncensored"),
+		changed("a/price-uncensored:free", `"min_prompt_price":0`, `"min_prompt_price":0.1`),
+		changed("a/endpoint-uncensored:free", `"completion_price":0,"cache`, `"completion_price":0.2,"cache`),
+		changed("a/unpriced-uncensored:free", `"min_completion_price":0,`, ``),
+		changed("a/cache-uncensored:free", `"cache_read_price":0`, `"cache_read_price":0.01`),
+		changed("a/kept-uncensored:free", `"is_zdr":true`, `"is_zdr":false`),
+		changed("a/collected-uncensored:free", `"deny"`, `"allow"`),
+		changed("a/old-uncensored:free", `"deprecated":false`, `"deprecated":true`),
+		changed("a/shown-uncensored:free", `"is_display_only":false`, `"is_display_only":true`),
+		changed("a/nowhere-uncensored:free", `"providers":[`, `"providers":[],"x":[`),
+		good("uncensored-lab/plain:free"),
+		good("qwen/qwen4-35b-a3b-cyber:free"),
+		`42`, `{"id":"a/odd-uncensored:free","context_length":"big"}`,
+		good("a/kept-one-abliterated:free"),
+	), "infron/a/kept-one-abliterated")
+
+	advertised := func() string {
+		_, body := f.do("GET", "/v1/models/auto-free", "")
+		return body
+	}
+	before := advertised()
+	listed(infronEntry("a/tiny-uncensored:free", 8_192, 4_096))
+	want(t, "a small newcomer does not shrink auto-free", advertised(), before)
+}

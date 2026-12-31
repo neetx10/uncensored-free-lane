@@ -213,7 +213,7 @@ func (rt *Router) publicID(m Model) string {
 func (rt *Router) autoJSON(models []Model) map[string]any {
 	pool := slices.DeleteFunc(slices.Clone(models), func(m Model) bool {
 		p := rt.catalog.Get(m.Provider)
-		return p != nil && p.smallLimits
+		return m.small || p != nil && p.smallLimits
 	})
 	if len(pool) == 0 {
 		pool = models
