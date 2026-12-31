@@ -10,7 +10,7 @@
 | [MegaNova](https://meganova.ai) | `BruhzWater/Sapphira-L3.3-70b-0.1`, `Steelskull/L3.3-MS-Nevoria-70b`, `FallenMerick/MN-Violet-Lotus-12B`, `Sao10K/L3-70B-Euryale-v2.1`, `Sao10K/L3-8B-Stheno-v3.2` | 50 req/UTC day **per model**, 20 req/min (resets 00:00 UTC / 19:00 EST; text RP only) | No (Tier 1) | [Register](https://console.meganova.ai/register) |
 | [ElectronHub](https://electronhub.ai) | `hermes-4-70b:free` | 5 req/day (10 Neutrinos/day at coeff 2, resets **21:00 UTC**), 5 req/min | No (Discord verify) | [Console](https://app.electronhub.ai) |
 
-Add any combination of providers. When one hits its limit or daily allowance, `auto-free` moves to the next.
+Add any combination of providers. `auto-free` uses UncensoredLabs and Inferway: when one hits its limit or daily allowance, it moves to the other. Kitani AI, MegaNova and ElectronHub join `auto-free` only while neither of those has a key; otherwise ask for their models by name.
 
 > **Notes:** Kitani AI and Inferway both expose `qwen/qwen4-35b-a3b-uncensored`; Kitani's IDs carry a `kitani/` prefix so both coexist with independent context limits and quotas. Kitani AI, MegaNova, and ElectronHub are left out of `auto-free` (still usable by model name) while UncensoredLabs or Inferway has a key, so they do not shrink `auto-free`'s advertised context/output limits. Model lists are fetched only for providers with a key configured (and fetched immediately when a provider gets its first key). ElectronHub's Hermes 4 70B is lightly aligned rather than abliterated, and MegaNova's Tier 1 list holds community unmoderated RP fine-tunes (no tools or vision).
 
@@ -36,7 +36,7 @@ You can turn on **rotation** for a provider group. Requests then take its keys o
 ## What it does
 
 - Checks the providers' model lists every 5 minutes. UncensoredLabs says which models are free; the others use curated uncensored/abliterated/RP lists verified against each provider's published `/models` catalog.
-- `auto-free` uses any free model; you can also ask for one by ID.
+- `auto-free` picks among the free models of UncensoredLabs and Inferway (those of the other providers only while neither has a key); you can also ask for any free model by ID.
 - Tries another model when one fails, and rests a failing model (30 s, 1, 2, then 5 minutes). A request too long for one model moves to one with a larger context. If the larger ones are only busy, the reply is `larger_model_busy` (try again), not `context_length_exceeded`.
 - Logs input, output and cached tokens for each request, as far as the provider reports them.
 - The dashboard works on phones, and every response asks search engines not to index it.
