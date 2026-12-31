@@ -77,7 +77,8 @@ func ParseRequest(path, agent string, raw []byte) (*Request, error) {
 		list = value("input")
 	}
 	r.Conversation, r.hasConversation = conversationKey(agent, list)
-	r.Audio = hasAudio(list)
+	r.Audio = hasPart(list, "input_audio", "audio_url")
+	r.Images = hasPart(list, "image_url", "input_image")
 
 	// Other gateways use these to pick models; they never influence routing.
 	drop := append([]string{"model", "models", "route", "provider"}, outputFields...)
@@ -94,7 +95,6 @@ func ParseRequest(path, agent string, raw []byte) (*Request, error) {
 	h.Write([]byte(path + " " + r.Model))
 	for _, f := range r.fields {
 		r.size += len(f.raw)
-		r.Images = r.Images || bytes.Contains(f.raw, []byte(`"image_url"`)) || bytes.Contains(f.raw, []byte(`"input_image"`))
 		images += imageBytes(f.raw)
 		h.Write(f.raw)
 	}
@@ -231,11 +231,12 @@ func imageBytes(b []byte) (n int) {
 	}
 }
 
-// hasAudio reports whether a message carries audio. A tool or a text that only
-// names these types does not count.
-func hasAudio(list []byte) (found bool) {
+// hasPart reports whether a message carries a part of one of these types. A tool
+// definition or a text that only names them does not count: an agent with a tool
+// that takes an image_url would otherwise never reach a text-only model.
+func hasPart(list []byte, kinds ...string) (found bool) {
 	// Looking first avoids walking large conversations that cannot hold any.
-	if !bytes.Contains(list, []byte(`"input_audio"`)) && !bytes.Contains(list, []byte(`"audio_url"`)) {
+	if !slices.ContainsFunc(kinds, func(kind string) bool { return bytes.Contains(list, []byte(`"`+kind+`"`)) }) {
 		return false
 	}
 	var look func(item []byte)
@@ -245,8 +246,8 @@ func hasAudio(list []byte) (found bool) {
 			case "type":
 				var kind string
 				_ = json.Unmarshal(m.value, &kind)
-				found = found || kind == "input_audio" || kind == "audio_url"
-			case "content":
+				found = found || slices.Contains(kinds, kind)
+			case "content", "output": // the Responses API puts a tool's result in output
 				_ = each(m.value, '[', func(part member) bool {
 					look(part.value)
 					return !found

@@ -55,3 +55,25 @@ func FuzzParseRequest(f *testing.F) {
 		}
 	})
 }
+
+func TestOnlyMessageContentCountsAsAnImage(t *testing.T) {
+	const url = `{"url":"data:image/png;base64,AAAA"}`
+	for name, c := range map[string]struct {
+		path, body string
+		images     bool
+	}{
+		"chat image":      {chatPath, `{"model":"x","messages":[{"role":"user","content":[{"type":"text","text":"see"},{"type":"image_url","image_url":` + url + `}]}]}`, true},
+		"responses image": {"/responses", `{"model":"x","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png"}]}]}`, true},
+		"bare item":       {"/responses", `{"model":"x","input":[{"type":"input_image","image_url":"https://example.com/a.png"}]}`, true},
+		"tool result":     {"/responses", `{"model":"x","input":[{"type":"function_call_output","call_id":"1","output":[{"type":"input_image","image_url":"https://example.com/a.png"}]}]}`, true},
+		"tool parameter":  {chatPath, `{"model":"x","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"look","parameters":{"type":"object","properties":{"image_url":{"type":"string"}},"required":["image_url"]}}}]}`, false},
+		"a mention":       {chatPath, `{"model":"x","messages":[{"role":"user","content":"send an \"image_url\""}]}`, false},
+		"a tool call":     {chatPath, `{"model":"x","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"1","type":"function","function":{"name":"look","arguments":"{\"image_url\":\"a\"}"}}]}]}`, false},
+	} {
+		r, err := ParseRequest(c.path, "one", []byte(c.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want(t, name, r.Images, c.images)
+	}
+}
