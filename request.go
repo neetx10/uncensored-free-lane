@@ -171,15 +171,7 @@ func (r *Request) BodyFor(model string, maxOutput int, allow map[string]bool) (i
 func filterFunctionTools(raw []byte) ([]byte, int) {
 	var kept [][]byte
 	err := each(raw, '[', func(m member) bool {
-		var typ string
-		_ = each(m.value, '{', func(f member) bool {
-			if f.key == "type" {
-				_ = json.Unmarshal(f.value, &typ)
-				return false
-			}
-			return true
-		})
-		if typ == "function" {
+		if isFunction(m.value) {
 			kept = append(kept, m.value)
 		}
 		return true
@@ -199,19 +191,25 @@ func filterFunctionTools(raw []byte) ([]byte, int) {
 	return buf.Bytes(), len(kept)
 }
 
+// toolChoiceAllowed accepts a word such as "auto", or a function by name.
 func toolChoiceAllowed(val []byte) bool {
-	if len(val) == 0 || val[0] != '{' {
-		return true
-	}
+	return len(val) > 0 && val[0] == '"' || isFunction(val)
+}
+
+// isFunction reports whether a tool or tool_choice object is a function and
+// nothing else. JSON readers disagree on which of two "type" keys counts, and
+// some ignore their case, so an object with more than one is refused.
+func isFunction(obj []byte) bool {
 	var typ string
-	_ = each(val, '{', func(f member) bool {
-		if f.key == "type" {
+	types := 0
+	err := each(obj, '{', func(f member) bool {
+		if strings.EqualFold(f.key, "type") {
+			types++
 			_ = json.Unmarshal(f.value, &typ)
-			return false
 		}
 		return true
 	})
-	return typ == "function"
+	return err == nil && types == 1 && typ == "function"
 }
 
 // imageBytes is the size of inline images, which do not count as text.

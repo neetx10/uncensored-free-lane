@@ -390,6 +390,24 @@ func TestInfronAllowListAndToolFiltering(t *testing.T) {
 	want(t, "infron dropped web-only tools", hasTools, false)
 	want(t, "infron dropped orphaned tool_choice", hasChoice, false)
 
+	// A second "type" key, however spelled, cannot smuggle a paid tool through.
+	for _, sneaky := range []string{
+		`{"type":"function","type":"web_search"}`,
+		`{"type":"web_search","type":"function"}`,
+		`{"type":"function","Type":"web_search"}`,
+		`{"type":"function","t\u0079pe":"web_search"}`,
+	} {
+		resp, _ = f.chat(ifGlm+":free", `,"tools":[`+sneaky+`],"tool_choice":`+sneaky)
+		want(t, "sneaky tool ok", resp.StatusCode, 200)
+		f.mu.Lock()
+		got := f.last
+		f.mu.Unlock()
+		_, hasTools = got["tools"]
+		_, hasChoice = got["tool_choice"]
+		want(t, "sneaky tool dropped "+sneaky, hasTools, false)
+		want(t, "sneaky tool_choice dropped "+sneaky, hasChoice, false)
+	}
+
 	// Other providers keep existing pass-through behavior unchanged.
 	resp, _ = f.chat("a", extras)
 	want(t, "uncensoredlabs ok", resp.StatusCode, 200)
