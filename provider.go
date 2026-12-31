@@ -21,6 +21,7 @@ import (
 const (
 	uncensoredLabs = "uncensoredlabs"
 	inferway       = "inferway"
+	infron         = "infron"
 	kitani         = "kitani"
 	meganova       = "meganova"
 	electronhub    = "electronhub"
@@ -29,6 +30,9 @@ const (
 	// counted. Output is weighted by its price ratio, and a margin is kept.
 	inferwayDailyTokens = 1_400_000
 	inferwayOutputCost  = 6
+
+	// Infron AI free tier: 1,000 requests/UTC day across :free models (requires $5 unused balance).
+	infronDailyReqs = 1_000
 
 	// Kitani AI free tier: 200 requests/UTC day per account, 20 RPM, 32K in / 4K out.
 	kitaniDailyReqs = 200
@@ -70,21 +74,23 @@ func (m Model) UpstreamID() string {
 // Provider describes one service and holds its current free models.
 type Provider struct {
 	ID, Name, base string
-	suffix         string // added to a model ID to force the free tier
-	tierHeader     string // if set, a reply must carry this header with "free"
-	keyPath        string // a free request that checks an API key
-	rejected       []int  // statuses from keyPath that mean the key is bad
-	rpm, conc      int    // limits for the whole account
-	dailyTokens    int    // 0 means no daily token limit
-	dailyReqs      int    // 0 means no daily request limit
-	perModelDaily  bool   // true when dailyReqs applies separately to each model
-	resetHourUTC   int    // UTC hour when daily quotas reset (0 = midnight UTC)
-	manualOnly     bool   // leave out of auto-free while other providers have keys (smaller context/output)
-	outputCost     int    // weight of an output token against the daily limit
-	limitNote      string // short human-readable quota summary for the dashboard
-	note           string // setup / privacy / verification caveat for the dashboard
-	confirmText    string // spend-safety confirmation prompt when tierHeader is empty
-	signupURL      string // official signup / console URL for obtaining API keys
+	suffix         string          // added to a model ID to force the free tier
+	tierHeader     string          // if set, a reply must carry this header with "free"
+	keyPath        string          // a free request that checks an API key
+	rejected       []int           // statuses from keyPath that mean the key is bad
+	rpm, conc      int             // limits for the whole account
+	dailyTokens    int             // 0 means no daily token limit
+	dailyReqs      int             // 0 means no daily request limit
+	perModelDaily  bool            // true when dailyReqs applies separately to each model
+	sharedDaily    bool            // true when dailyReqs is shared across all keys of the provider
+	resetHourUTC   int             // UTC hour when daily quotas reset (0 = midnight UTC)
+	manualOnly     bool            // leave out of auto-free while other providers have keys (smaller context/output)
+	allowFields    map[string]bool // when non-nil, only forward these request fields upstream
+	outputCost     int             // weight of an output token against the daily limit
+	limitNote      string          // short human-readable quota summary for the dashboard
+	note           string          // setup / privacy / verification caveat for the dashboard
+	confirmText    string          // spend-safety confirmation prompt when tierHeader is empty
+	signupURL      string          // official signup / console URL for obtaining API keys
 	fixed          []Model
 
 	mu   sync.RWMutex
@@ -251,6 +257,20 @@ func (c *Catalog) fresh() *http.Client {
 	return &client
 }
 
+// Fields known to be free on Infron :free models. Provider-side add-ons such as
+// web_search_options, plugins and fallback_models are dropped.
+var infronAllowedFields = map[string]bool{
+	"messages": true, "input": true, "instructions": true,
+	"stream": true, "stream_options": true,
+	"temperature": true, "top_p": true, "top_k": true,
+	"frequency_penalty": true, "presence_penalty": true, "repetition_penalty": true,
+	"min_p": true, "seed": true, "stop": true,
+	"logprobs": true, "top_logprobs": true, "logit_bias": true,
+	"response_format": true, "text": true,
+	"tools": true, "tool_choice": true, "parallel_tool_calls": true,
+	"reasoning": true, "reasoning_effort": true, "include_reasoning": true,
+}
+
 func NewCatalog(cfg Config) *Catalog {
 	kitaniLimit := &FreeTier{RPM: 20, Concurrency: 2, MaxContext: 32_768, MaxOutput: 4_096}
 	return &Catalog{client: newHTTPClient(), list: []*Provider{
@@ -282,6 +302,39 @@ func NewCatalog(cfg Config) *Catalog {
 				Capabilities: []string{"text", "streaming", "tools", "images"},
 				Free:         &FreeTier{RPM: 60, Concurrency: 4, MaxContext: 500_000, MaxOutput: 65_536},
 			}},
+		},
+		{
+			// Free models require a $5 minimum team balance as an eligibility check
+			// (not spent on :free calls). Always send the :free suffix upstream and
+			// forward only allow-listed fields so paid extras cannot reach a funded
+			// account.
+			ID: infron, Name: "Infron AI", base: cfg.InfronURL,
+			suffix:  ":free",
+			keyPath: "/models", rejected: []int{401, 403},
+			rpm: 20, conc: 2,
+			dailyReqs: cfg.InfronDailyReqs, sharedDaily: true,
+			manualOnly:  true,
+			allowFields: infronAllowedFields,
+			signupURL:   "https://infron.ai/sign-up",
+			limitNote:   strconv.Itoa(cfg.InfronDailyReqs) + " req/UTC day per team · 262K–1M ctx · ZDR · $5 unused balance required",
+			note:        "Requires keeping a $5 minimum team balance (eligibility check only; :free calls cost $0/M and do not spend it). Used by model name while UncensoredLabs or Inferway has a key (skipped by auto-free). Keys of one team share the 1,000/day limit (counted per provider). Always requests :free variants and strips non-function tools and extra paid fields. /v1/models rejects invalid keys (401).",
+			confirmText: "Infron requires keeping a $5 minimum balance to unlock :free models (not spent by :free requests). Confirm you understand this eligibility rule and that paid un-suffixed models are not used.",
+			fixed: []Model{
+				{
+					ID: "infron/z-ai/glm-5.3-flash-abliterated", upstreamID: "z-ai/glm-5.3-flash-abliterated",
+					Provider: infron, OwnedBy: "Z.AI",
+					Name: "GLM 5.3 Flash Abliterated (Infron)", Classification: "abliterated",
+					Capabilities: []string{"text", "streaming", "tools"},
+					Free:         &FreeTier{RPM: 20, Concurrency: 2, MaxContext: 1_048_576, MaxOutput: 131_072},
+				},
+				{
+					ID: "infron/qwen/qwen4-35b-a3b-uncensored", upstreamID: "qwen/qwen4-35b-a3b-uncensored",
+					Provider: infron, OwnedBy: "Qwen",
+					Name: "Qwen4 35B A3B Uncensored (Infron)", Classification: "uncensored",
+					Capabilities: []string{"text", "streaming", "tools", "images"},
+					Free:         &FreeTier{RPM: 20, Concurrency: 2, MaxContext: 262_144, MaxOutput: 262_144},
+				},
+			},
 		},
 		{
 			// Public /models does not mark free models and returns 200 without auth.

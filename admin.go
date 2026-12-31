@@ -594,11 +594,14 @@ func (rt *Router) overview(c *adminContext) (any, error) {
 		used, usedReqs, dailyReqs := 0, 0, 0
 		for _, key := range keys {
 			used += rt.quota.UsedDay(scoped(p.ID, key), p.resetHourUTC)
-			if !p.perModelDaily && p.dailyReqs > 0 {
+			if !p.perModelDaily && !p.sharedDaily && p.dailyReqs > 0 {
 				usedReqs += rt.quota.UsedReqs(p, "", key)
 			}
 		}
-		if !p.perModelDaily && p.dailyReqs > 0 {
+		if p.sharedDaily && p.dailyReqs > 0 {
+			dailyReqs = p.dailyReqs
+			usedReqs = rt.quota.UsedReqs(p, "", "")
+		} else if !p.perModelDaily && p.dailyReqs > 0 {
 			dailyReqs = p.dailyReqs * max(len(keys), 1)
 		}
 		providers = append(providers, map[string]any{

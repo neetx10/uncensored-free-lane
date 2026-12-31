@@ -2,17 +2,18 @@
 
 **freelane** (the program's name) is a small OpenAI-compatible router for free uncensored and abliterated models, built for running a few AI agents. This is an independent project, not affiliated with or endorsed by the providers.
 
-| Provider | Free uncensored / RP models | Free limit & reset | Card required | Get key |
+| Provider | Free uncensored / RP models | Free limit & reset | Eligibility | Get key |
 |---|---|---|---|---|
-| [UncensoredLabs](https://uncensoredlabs.dev) | found automatically (`:free`) | about 10 requests/min, 2 at once | No | [Sign up](https://uncensoredlabs.dev/signup) |
-| [Inferway](https://inferway.ai) | `qwen/qwen4-35b-a3b-uncensored` | ~1.5M token-equivalents/UTC day, 60 req/min | No | [Sign up](https://inferway.ai/sign-up) |
-| [Kitani AI](https://kitani.ai) | `kitani/qwen/qwen4-35b-a3b-abliterated`, `kitani/qwen/qwen4-35b-a3b-uncensored`, `kitani/qwen/qwen3.8-27b-uncensored` | 200 req/UTC day per account, 20 req/min (32K in / 4K out; 20 img/day, 2 req/min) | No (email verify) | [Sign up](https://kitani.ai/signup) |
-| [MegaNova](https://meganova.ai) | `BruhzWater/Sapphira-L3.3-70b-0.1`, `Steelskull/L3.3-MS-Nevoria-70b`, `FallenMerick/MN-Violet-Lotus-12B`, `Sao10K/L3-70B-Euryale-v2.1`, `Sao10K/L3-8B-Stheno-v3.2` | 50 req/UTC day **per model**, 20 req/min (resets 00:00 UTC / 19:00 EST; text RP only) | No (Tier 1) | [Register](https://console.meganova.ai/register) |
-| [ElectronHub](https://electronhub.ai) | `hermes-4-70b:free` | 5 req/day (10 Neutrinos/day at coeff 2, resets **21:00 UTC**), 5 req/min | No (Discord verify) | [Console](https://app.electronhub.ai) |
+| [UncensoredLabs](https://uncensoredlabs.dev) | found automatically (`:free`) | about 10 requests/min, 2 at once | No card | [Sign up](https://uncensoredlabs.dev/signup) |
+| [Inferway](https://inferway.ai) | `qwen/qwen4-35b-a3b-uncensored` | ~1.5M token-equivalents/UTC day, 60 req/min | No card | [Sign up](https://inferway.ai/sign-up) |
+| [Infron AI](https://infron.ai/collections/free-models) | `infron/z-ai/glm-5.3-flash-abliterated:free` (1M), `infron/qwen/qwen4-35b-a3b-uncensored:free` (262K) | 1,000 req/UTC day per team (`00:00 UTC`), ZDR | **\$5 unused balance** (not spent on `:free`) | [Sign up](https://infron.ai/sign-up) |
+| [Kitani AI](https://kitani.ai) | `kitani/qwen/qwen4-35b-a3b-abliterated`, `kitani/qwen/qwen4-35b-a3b-uncensored`, `kitani/qwen/qwen3.8-27b-uncensored` | 200 req/UTC day per account, 20 req/min (32K in / 4K out; 20 img/day, 2 req/min) | No card (email verify) | [Sign up](https://kitani.ai/signup) |
+| [MegaNova](https://meganova.ai) | `BruhzWater/Sapphira-L3.3-70b-0.1`, `Steelskull/L3.3-MS-Nevoria-70b`, `FallenMerick/MN-Violet-Lotus-12B`, `Sao10K/L3-70B-Euryale-v2.1`, `Sao10K/L3-8B-Stheno-v3.2` | 50 req/UTC day **per model**, 20 req/min (resets 00:00 UTC / 19:00 EST; text RP only) | No card (Tier 1) | [Register](https://console.meganova.ai/register) |
+| [ElectronHub](https://electronhub.ai) | `hermes-4-70b:free` | 5 req/day (10 Neutrinos/day at coeff 2, resets **21:00 UTC**), 5 req/min | No card (Discord verify) | [Console](https://app.electronhub.ai) |
 
-Add any combination of providers. `auto-free` uses UncensoredLabs and Inferway: when one hits its limit or daily allowance, it moves to the other. Kitani AI, MegaNova and ElectronHub join `auto-free` only while neither of those has a key; otherwise ask for their models by name.
+Add any combination of providers. `auto-free` uses UncensoredLabs and Inferway: when one hits its limit or daily allowance, it moves to the other. Infron AI, Kitani AI, MegaNova and ElectronHub join `auto-free` only while neither of those has a key; otherwise ask for their models by name.
 
-> **Notes:** Kitani AI and Inferway both expose `qwen/qwen4-35b-a3b-uncensored`; Kitani's IDs carry a `kitani/` prefix so both coexist with independent context limits and quotas. Kitani AI, MegaNova, and ElectronHub are left out of `auto-free` (still usable by model name) while UncensoredLabs or Inferway has a key, so they do not shrink `auto-free`'s advertised context/output limits. Model lists are fetched only for providers with a key configured (and fetched immediately when a provider gets its first key). ElectronHub's Hermes 4 70B is lightly aligned rather than abliterated, and MegaNova's Tier 1 list holds community unmoderated RP fine-tunes (no tools or vision).
+> **Notes:** Kitani AI and Inferway both expose `qwen/qwen4-35b-a3b-uncensored`; Kitani's IDs carry a `kitani/` prefix (and Infron's carry `infron/`) so all coexist with independent context limits and quotas. Infron AI, Kitani AI, MegaNova, and ElectronHub are left out of `auto-free` (still usable by model name) while UncensoredLabs or Inferway has a key, so `auto-free` keeps larger limits and does not silently send agent prompts to them. Keys belonging to the same Infron team share its 1,000/day limit (counted per provider, not per key). Model lists are fetched only for providers with a key configured (and fetched immediately when a provider gets its first key). ElectronHub's Hermes 4 70B is lightly aligned rather than abliterated, and MegaNova's Tier 1 list holds community unmoderated RP fine-tunes (no tools or vision).
 
 ## Provider key groups & rotation
 
@@ -28,6 +29,7 @@ You can turn on **rotation** for a provider group. Requests then take its keys o
 
 - **UncensoredLabs:** only `:free` models are requested, and the provider is stopped if a reply is not marked free.
 - **Inferway:** check this yourself. Its replies do not say whether they were free, and an account with money is charged once the free amount is used. Use an account that has never added funds, or create the key with the spend limit **"Free quota and token packs only"** and hold no token pack. freelane also stops at its own daily estimate.
+- **Infron AI:** requires keeping a **\$5 minimum team balance** to unlock `:free` models (eligibility check only; `:free` requests cost `$0/M` and do not spend it). freelane pins Infron to the two `:free` uncensored/abliterated variants, always appends `:free` upstream so un-suffixed paid variants are never called, forwards only allow-listed free fields (dropping `web_search_options`, `plugins`, `fallback_models`, and non-function tools), and counts its 1,000/day limit per provider because keys of one team share it. Both variants currently advertise `is_zdr: true` and `data_collection_policy: "deny"`. `/v1/models` rejects invalid keys with `401`.
 - **Kitani AI:** do not add paid credits to a free-tier account (without credits, it returns HTTP `429 free_tier_limit` at the daily cap). **Privacy caveat:** Kitani sends free-tier conversation text, images, and tool definitions to **OpenAI Moderation** before routing to miners, even when zero data retention is enabled. Free traffic uses leftover capacity after paid traffic.
 - **MegaNova:** turn off **"Allow paid usage after free Quota"** in MegaNova's dashboard, or use an account with no funds.
 - **ElectronHub:** `:free` models spend daily Neutrinos rather than paid credits; avoid funding the account if you want strict free-only enforcement.
@@ -114,10 +116,11 @@ Reset a forgotten password with `docker compose run --rm freelane user NAME ROLE
 | `HOURLY_LIMIT` | `300` | Default requests per agent per hour |
 | `SHARED_LIMIT` | `true` | All UncensoredLabs models share 10 a minute and 2 at once. It does not say whether limits are per account or per model |
 | `INFERWAY_DAILY_TOKENS` | `1400000` | Daily count, with output weighted 6 times |
+| `INFRON_DAILY_REQUESTS` | `1000` | Daily free requests across Infron AI `:free` models (resets 00:00 UTC) |
 | `KITANI_DAILY_REQUESTS` | `200` | Daily free requests per Kitani AI account/key (resets 00:00 UTC) |
 | `MEGANOVA_DAILY_REQUESTS` | `50` | Daily free requests per MegaNova model per key (resets 00:00 UTC) |
 | `ELECTRONHUB_DAILY_REQUESTS` | `5` | Daily free requests for `hermes-4-70b:free` (resets 21:00 UTC) |
-| `UNCENSOREDLABS_BASE_URL`, `INFERWAY_BASE_URL`, `KITANI_BASE_URL`, `MEGANOVA_BASE_URL`, `ELECTRONHUB_BASE_URL` | the public APIs | For testing |
+| `UNCENSOREDLABS_BASE_URL`, `INFERWAY_BASE_URL`, `INFRON_BASE_URL`, `KITANI_BASE_URL`, `MEGANOVA_BASE_URL`, `ELECTRONHUB_BASE_URL` | the public APIs | For testing |
 | `TRUST_PROXY` | `false` | Behind Cloudflare: read the client address from it, and redirect its plain-HTTP visitors to HTTPS |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | unset | Standard outbound proxy settings for model-list refreshes and keys without their own proxy |
 

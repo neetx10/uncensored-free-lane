@@ -50,10 +50,13 @@ func (f *fixture) sent() string {
 
 const providerKey = "ul_test_provider_key_1234"
 const inferwayKey = "iw_test_provider_key_5678"
+const infronKey = "if_test_provider_key_4321"
 const kitaniKey = "kt_test_provider_key_9012"
 const meganovaKey = "mn_test_provider_key_3456"
 const electronhubKey = "eh_test_provider_key_7890"
 const iwModel = "qwen/qwen4-35b-a3b-uncensored"
+const ifGlm = "infron/z-ai/glm-5.3-flash-abliterated"
+const ifQwen = "infron/qwen/qwen4-35b-a3b-uncensored"
 const ktAbliterated = "kitani/qwen/qwen4-35b-a3b-abliterated"
 const ktUncensored = "kitani/qwen/qwen4-35b-a3b-uncensored"
 const ktQwen38 = "kitani/qwen/qwen3.8-27b-uncensored"
@@ -70,6 +73,8 @@ func setup(t *testing.T, answer reply, change ...func(*Config)) *fixture {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/inf/"):
 			wantKey = inferwayKey
+		case strings.HasPrefix(r.URL.Path, "/ifr/"):
+			wantKey = infronKey
 		case strings.HasPrefix(r.URL.Path, "/kit/"):
 			wantKey = kitaniKey
 		case strings.HasPrefix(r.URL.Path, "/mn/"):
@@ -87,6 +92,13 @@ func setup(t *testing.T, answer reply, change ...func(*Config)) *fixture {
 			return
 		case "/inf/v1/usage": // console API: API keys are refused
 			w.WriteHeader(401)
+			return
+		case "/ifr/v1/models":
+			if a := r.Header.Get("Authorization"); a != "" && strings.Contains(a, "rejected") {
+				w.WriteHeader(401)
+				return
+			}
+			io.WriteString(w, `{"data":[{"id":"z-ai/glm-5.3-flash-abliterated:free"},{"id":"z-ai/glm-5.3-flash-abliterated"},{"id":"qwen/qwen4-35b-a3b-uncensored:free"},{"id":"qwen/qwen4-35b-a3b-cyber:free"}]}`)
 			return
 		case "/kit/v1/models":
 			io.WriteString(w, `{"data":[{"id":"qwen/qwen4-35b-a3b"},{"id":"qwen/qwen4-35b-a3b-abliterated"},{"id":"qwen/qwen4-35b-a3b-uncensored"},{"id":"qwen/qwen3.8-27b-uncensored"}]}`)
@@ -131,7 +143,7 @@ func setup(t *testing.T, answer reply, change ...func(*Config)) *fixture {
 	t.Cleanup(up.Close)
 
 	cfg := DefaultConfig()
-	cfg.UncensoredLabsURL, cfg.InferwayURL = up.URL+"/v1", up.URL+"/inf/v1"
+	cfg.UncensoredLabsURL, cfg.InferwayURL, cfg.InfronURL = up.URL+"/v1", up.URL+"/inf/v1", up.URL+"/ifr/v1"
 	cfg.KitaniURL, cfg.MegaNovaURL, cfg.ElectronHubURL = up.URL+"/kit/v1", up.URL+"/mn/v1", up.URL+"/eh/v1"
 	cfg.SharedLimit = false
 	cfg.QueueTimeout = 3 * time.Second

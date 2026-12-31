@@ -39,6 +39,7 @@ const (
 var defaultOrder = []string{
 	"qwen4-35b-a3b-abliterated", "muse-glimmer-1.5-abliterated", "mistral-5-nano-abliterated",
 	"qwen/qwen4-35b-a3b-uncensored",
+	"infron/z-ai/glm-5.3-flash-abliterated", "infron/qwen/qwen4-35b-a3b-uncensored",
 	"kitani/qwen/qwen4-35b-a3b-abliterated", "kitani/qwen/qwen4-35b-a3b-uncensored", "kitani/qwen/qwen3.8-27b-uncensored",
 	"hermes-4-70b",
 	"BruhzWater/Sapphira-L3.3-70b-0.1", "Steelskull/L3.3-MS-Nevoria-70b", "FallenMerick/MN-Violet-Lotus-12B",
@@ -53,24 +54,26 @@ type Config struct {
 	QueueMax       int
 	SharedLimit    bool // hold UncensoredLabs models to one account budget
 
-	UncensoredLabsURL, InferwayURL         string
-	KitaniURL, MegaNovaURL, ElectronHubURL string
-	InferwayDailyTokens                    int
-	KitaniDailyReqs                        int
-	MegaNovaDailyReqs                      int
-	ElectronHubDailyReqs                   int
-	HourlyLimit                            int
-	TrustProxy                             bool
-	MaxBody, MaxHeld                       int64
+	UncensoredLabsURL, InferwayURL, InfronURL string
+	KitaniURL, MegaNovaURL, ElectronHubURL    string
+	InferwayDailyTokens                       int
+	InfronDailyReqs                           int
+	KitaniDailyReqs                           int
+	MegaNovaDailyReqs                         int
+	ElectronHubDailyReqs                      int
+	HourlyLimit                               int
+	TrustProxy                                bool
+	MaxBody, MaxHeld                          int64
 }
 
 func DefaultConfig() Config {
 	return Config{
 		QueueTimeout: 30 * time.Second, FirstReply: 40 * time.Second, NonStreamLimit: 60 * time.Second,
 		Budget: 80 * time.Second, QueueMax: 20, SharedLimit: true, HourlyLimit: 300,
-		UncensoredLabsURL: "https://uncensoredlabs.dev/v1", InferwayURL: "https://api.inferway.ai/v1",
+		UncensoredLabsURL: "https://uncensoredlabs.dev/v1", InferwayURL: "https://api.inferway.ai/v1", InfronURL: "https://api.infron.ai/v1",
 		KitaniURL: "https://api.kitani.ai/v1", MegaNovaURL: "https://api.meganova.ai/v1", ElectronHubURL: "https://api.electronhub.ai/v1",
 		InferwayDailyTokens:  inferwayDailyTokens,
+		InfronDailyReqs:      infronDailyReqs,
 		KitaniDailyReqs:      kitaniDailyReqs,
 		MegaNovaDailyReqs:    megaNovaDailyReqs,
 		ElectronHubDailyReqs: electronHubDailyReqs,
@@ -826,7 +829,7 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 	defer timer.Stop()
 
 	newRequest := func() (*http.Request, error) {
-		body, length := c.Body(upstreamModel, maxOutput)
+		body, length := c.BodyFor(upstreamModel, maxOutput, provider.allowFields)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, provider.base+c.Path, body)
 		if err != nil {
 			return nil, err
@@ -1147,6 +1150,25 @@ func (rt *Router) refused(w http.ResponseWriter, c *call, lane string, provider 
 		rt.health.Abandon(model)
 		note(status, code)
 		f.drop = rt.noRoomierThan(model)
+		return skip, f
+	case provider.ID == infron && strings.Contains(strings.ToLower(e.Error.Message), "free model daily limit exceeded"):
+		rt.health.Abandon(model)
+		rt.quota.ExhaustReqs(provider, model, keyID)
+		note(status, "daily allowance used")
+		f.status, f.code, f.drop, f.body = http.StatusTooManyRequests, "daily_allowance_used", siblings, nil
+		f.header = nil
+		return skip, f
+	case provider.ID == infron && (status == http.StatusPaymentRequired || strings.Contains(strings.ToLower(e.Error.Message), "free model requires team balance")):
+		rt.health.Abandon(model)
+		rt.limiter.Block(lane, defaultPause, true)
+		note(status, "account: "+code)
+		slog.Error("provider account rejected", "provider", provider.ID, "status", status, "code", code)
+		msg := cmpOr(e.Error.Message, "Infron refused the request (HTTP "+strconv.Itoa(status)+").")
+		errBody, _ := json.Marshal(map[string]any{"error": map[string]any{"message": msg, "type": "invalid_request_error", "code": "upstream_account_error", "param": nil}})
+		f.status, f.code, f.drop, f.body, f.header = http.StatusBadGateway, "upstream_account_error", siblings, errBody, nil
+		if keyID != "" {
+			f.drop, f.dropKey = nil, keyID
+		}
 		return skip, f
 	case provider.dailyTokens > 0 && (code == "free_quota_exhausted" || status == http.StatusPaymentRequired):
 		rt.health.Abandon(model)

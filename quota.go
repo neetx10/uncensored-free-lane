@@ -51,6 +51,9 @@ func nextReset(resetHourUTC int) time.Time {
 // reqQuotaKey names a daily request counter inside the existing quota.json map
 // so existing saved files stay compatible.
 func reqQuotaKey(p *Provider, model, keyID string) string {
+	if p.sharedDaily {
+		return "req:" + p.ID
+	}
 	if p.perModelDaily {
 		return "req:" + scoped(model, keyID)
 	}

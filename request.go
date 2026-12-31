@@ -11,14 +11,19 @@ import (
 	"strings"
 )
 
+type reqField struct {
+	key        string
+	value, raw []byte
+}
+
 // Request is a parsed call. Its fields point into the original body, which is
 // therefore held only once while waiting and across retries.
 type Request struct {
 	Path            string
 	Model           string
 	Stream          bool
-	fields          [][]byte // the other members, as "key":value
-	size            int      // bytes in fields
+	fields          []reqField // the other members, as "key":value
+	size            int        // bytes in fields
 	outputField     string
 	output          int
 	Tools, Images   bool
@@ -78,20 +83,20 @@ func ParseRequest(path, agent string, raw []byte) (*Request, error) {
 	drop := append([]string{"model", "models", "route", "provider"}, outputFields...)
 	for _, m := range members {
 		if !slices.Contains(drop, m.key) {
-			r.fields = append(r.fields, m.raw)
+			r.fields = append(r.fields, reqField{key: m.key, value: m.value, raw: m.raw})
 		}
 	}
 	if r.Stream && path == chatPath && value("stream_options") == nil {
-		r.fields = append(r.fields, includeUsage) // for token counts
+		r.fields = append(r.fields, reqField{key: "stream_options", value: includeUsage[len(`"stream_options":`):], raw: includeUsage}) // for token counts
 	}
 	images := 0
 	h := sha256.New()
 	h.Write([]byte(path + " " + r.Model))
 	for _, f := range r.fields {
-		r.size += len(f)
-		r.Images = r.Images || bytes.Contains(f, []byte(`"image_url"`)) || bytes.Contains(f, []byte(`"input_image"`))
-		images += imageBytes(f)
-		h.Write(f)
+		r.size += len(f.raw)
+		r.Images = r.Images || bytes.Contains(f.raw, []byte(`"image_url"`)) || bytes.Contains(f.raw, []byte(`"input_image"`))
+		images += imageBytes(f.raw)
+		h.Write(f.raw)
 	}
 	h.Sum(r.Hash[:0])
 	r.Context = (r.size - images) / 4 // rough; the provider checks exactly
@@ -102,6 +107,14 @@ var comma, closing = []byte(","), []byte("}")
 
 // Body is the request for one model, built without copying the large parts.
 func (r *Request) Body(model string, maxOutput int) (io.Reader, int64) {
+	return r.BodyFor(model, maxOutput, nil)
+}
+
+// BodyFor builds the request for one model. When allow is non-nil (for funded
+// accounts where unknown fields could incur charges), only allow-listed fields
+// are forwarded, tools are restricted to client "function" tools, and
+// stream_options is sent only as include_usage.
+func (r *Request) BodyFor(model string, maxOutput int, allow map[string]bool) (io.Reader, int64) {
 	name, _ := json.Marshal(model)
 	head := append([]byte(`{"model":`), name...)
 	if r.outputField != "" {
@@ -112,11 +125,93 @@ func (r *Request) Body(model string, maxOutput int) (io.Reader, int64) {
 		head = append(head, `,"`+r.outputField+`":`+strconv.Itoa(n)...)
 	}
 	parts := []io.Reader{bytes.NewReader(head)}
+	length := len(head) + 1
+	keptTools := false
+	hasTools := false
+	if allow != nil {
+		for _, f := range r.fields {
+			if f.key == "tools" {
+				hasTools = true
+				_, n := filterFunctionTools(f.value)
+				keptTools = n > 0
+			}
+		}
+	}
 	for _, f := range r.fields {
-		parts = append(parts, bytes.NewReader(comma), bytes.NewReader(f))
+		raw := f.raw
+		if allow != nil {
+			if !allow[f.key] {
+				continue
+			}
+			switch f.key {
+			case "stream_options":
+				if !r.Stream || r.Path != chatPath {
+					continue
+				}
+				raw = includeUsage
+			case "tools":
+				filtered, n := filterFunctionTools(f.value)
+				if n == 0 {
+					continue
+				}
+				raw = filtered
+			case "tool_choice":
+				if hasTools && !keptTools || !toolChoiceAllowed(f.value) {
+					continue
+				}
+			}
+		}
+		parts = append(parts, bytes.NewReader(comma), bytes.NewReader(raw))
+		length += 1 + len(raw)
 	}
 	parts = append(parts, bytes.NewReader(closing))
-	return io.MultiReader(parts...), int64(len(head) + r.size + len(r.fields) + 1)
+	return io.MultiReader(parts...), int64(length)
+}
+
+func filterFunctionTools(raw []byte) ([]byte, int) {
+	var kept [][]byte
+	err := each(raw, '[', func(m member) bool {
+		var typ string
+		_ = each(m.value, '{', func(f member) bool {
+			if f.key == "type" {
+				_ = json.Unmarshal(f.value, &typ)
+				return false
+			}
+			return true
+		})
+		if typ == "function" {
+			kept = append(kept, m.value)
+		}
+		return true
+	})
+	if err != nil || len(kept) == 0 {
+		return nil, 0
+	}
+	var buf bytes.Buffer
+	buf.WriteString(`"tools":[`)
+	for i, item := range kept {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		buf.Write(item)
+	}
+	buf.WriteByte(']')
+	return buf.Bytes(), len(kept)
+}
+
+func toolChoiceAllowed(val []byte) bool {
+	if len(val) == 0 || val[0] != '{' {
+		return true
+	}
+	var typ string
+	_ = each(val, '{', func(f member) bool {
+		if f.key == "type" {
+			_ = json.Unmarshal(f.value, &typ)
+			return false
+		}
+		return true
+	})
+	return typ == "function"
 }
 
 // imageBytes is the size of inline images, which do not count as text.

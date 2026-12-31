@@ -175,6 +175,7 @@ func TestNewProvidersRequireFreeOnlyConfirmationAndProvidersEndpoint(t *testing.
 	f := setup(t, always)
 	admin := signIn(t, f, "ad", Admin)
 	for _, c := range []struct{ id, key string }{
+		{infron, "if_test_key_0123456789"},
 		{kitani, "kt_test_key_0123456789"},
 		{meganova, "mn_test_key_0123456789"},
 		{electronhub, "eh_test_key_0123456789"},
@@ -184,6 +185,8 @@ func TestNewProvidersRequireFreeOnlyConfirmationAndProvidersEndpoint(t *testing.
 		status, body := admin.call("POST", "/keys", `{"provider":"`+c.id+`","label":"k1","key":"`+c.key+`","free_only":true}`)
 		want(t, c.id+" confirmed "+body, status, 200)
 	}
+	status, _ := admin.call("POST", "/keys", `{"provider":"infron","label":"bad","key":"if_rejected_0123456789","free_only":true}`)
+	want(t, "infron rejected key", status, 400)
 
 	status, body := admin.call("GET", "/providers", "")
 	want(t, "GET /providers status", status, 200)
@@ -200,7 +203,7 @@ func TestNewProvidersRequireFreeOnlyConfirmationAndProvidersEndpoint(t *testing.
 	if err := json.Unmarshal([]byte(body), &list); err != nil {
 		t.Fatal(err)
 	}
-	want(t, "5 providers returned", len(list), 5)
+	want(t, "6 providers returned", len(list), 6)
 	byID := map[string]int{}
 	for i, p := range list {
 		byID[p.ID] = i
@@ -209,6 +212,9 @@ func TestNewProvidersRequireFreeOnlyConfirmationAndProvidersEndpoint(t *testing.
 	want(t, "uncensoredlabs handle", list[byID[uncensoredLabs]].Handle, "#uncensoredlabs")
 	want(t, "uncensoredlabs signup", list[byID[uncensoredLabs]].SignupURL, "https://uncensoredlabs.dev/signup")
 	want(t, "inferway signup", list[byID[inferway]].SignupURL, "https://inferway.ai/sign-up")
+	want(t, "infron handle", list[byID[infron]].Handle, "#infron")
+	want(t, "infron signup", list[byID[infron]].SignupURL, "https://infron.ai/sign-up")
+	want(t, "infron daily reqs", list[byID[infron]].DailyReqs, infronDailyReqs)
 	want(t, "kitani signup", list[byID[kitani]].SignupURL, "https://kitani.ai/signup")
 	want(t, "meganova signup", list[byID[meganova]].SignupURL, "https://console.meganova.ai/register")
 	want(t, "electronhub signup", list[byID[electronhub]].SignupURL, "https://app.electronhub.ai")
@@ -253,29 +259,31 @@ func TestSmallModelsDoNotShrinkAutoFree(t *testing.T) {
 	want(t, "inferway auto-free context", ctxLen, 500_000)
 	want(t, "inferway auto-free output", outLen, 65_536)
 
+	addProviderKey(f, infron, "ik1", infronKey)
 	addProviderKey(f, kitani, "kk1", kitaniKey)
 	addProviderKey(f, meganova, "mk1", meganovaKey)
 	addProviderKey(f, electronhub, "ek1", electronhubKey)
 
-	// Small-context providers must not shrink auto-free's advertised limits.
+	// Manual-only providers must not shrink auto-free's advertised limits.
 	ctxLen, outLen = autoInfo()
 	want(t, "auto-free context stays 500K", ctxLen, 500_000)
 	want(t, "auto-free output stays 65K", outLen, 65_536)
 
-	// auto-free does not fall back to manual-only small providers while inferway is keyed.
+	// auto-free does not fall back to manual-only providers (including Infron) while inferway is keyed.
 	resp, _ := f.chat("auto-free")
 	want(t, "auto-free only tried inferway", f.sent(), iwModel)
-	want(t, "auto-free fails instead of shrinking", resp.StatusCode, http.StatusServiceUnavailable)
+	want(t, "auto-free fails instead of falling back to manual-only", resp.StatusCode, http.StatusServiceUnavailable)
 
-	// All small-provider models remain directly usable by name.
-	for _, id := range []string{ktAbliterated, mnSapphira, "hermes-4-70b:free"} {
+	// All manual-only provider models remain directly usable by name.
+	for _, id := range []string{ifGlm + ":free", ktAbliterated, mnSapphira, "hermes-4-70b:free"} {
 		resp, _ := f.chat(id)
 		want(t, "direct call ok: "+id, resp.StatusCode, 200)
 	}
 
-	// When only a small-context provider has a key, auto-free still serves it.
+	// When only manual-only providers have keys, auto-free still serves them.
 	f.rt.store.Update(func(st *State) error {
 		delete(st.Active, inferway)
+		delete(st.Active, infron)
 		delete(st.Active, meganova)
 		delete(st.Active, electronhub)
 		return nil
@@ -294,6 +302,7 @@ func TestRefreshSkipsKeylessProviders(t *testing.T) {
 
 	f := setup(t, always, func(c *Config) {
 		c.InferwayURL = down.URL + "/inf/v1"
+		c.InfronURL = down.URL + "/ifr/v1"
 		c.KitaniURL = down.URL + "/kit/v1"
 		c.MegaNovaURL = down.URL + "/mn/v1"
 		c.ElectronHubURL = down.URL + "/eh/v1"
@@ -317,4 +326,159 @@ func TestRefreshSkipsKeylessProviders(t *testing.T) {
 		t.Fatal("expected error when a keyed provider fails to refresh")
 	}
 	want(t, "keyed provider was fetched", unusedHits.Load(), 1)
+}
+
+func TestInfronFreeSuffixAndQuota(t *testing.T) {
+	f := setup(t, always, func(c *Config) { c.InfronDailyReqs = 2 })
+	_, body := f.do("GET", "/v1/models", "")
+	for _, hidden := range []string{ifGlm, ifQwen} {
+		want(t, "hidden without key: "+hidden, strings.Contains(body, hidden), false)
+	}
+
+	addProviderKey(f, infron, "ik1", infronKey)
+	_, body = f.do("GET", "/v1/models", "")
+	for _, shown := range []string{ifGlm + ":free", ifQwen + ":free"} {
+		want(t, "shown with key: "+shown, strings.Contains(body, `"`+shown+`"`), true)
+	}
+	// Never expose un-suffixed paid variants or the non-uncensored cyber model.
+	want(t, "un-suffixed paid variant hidden", strings.Contains(body, `"`+ifGlm+`"`), false)
+	want(t, "cyber model excluded", strings.Contains(body, "cyber"), false)
+
+	// Always sends exact :free ID upstream and counts against the shared team pool.
+	resp, _ := f.chat(ifGlm + ":free")
+	want(t, "glm ok", resp.StatusCode, 200)
+	want(t, "sent with :free suffix", f.sent(), "z-ai/glm-5.3-flash-abliterated:free")
+	resp, _ = f.chat(ifQwen)
+	want(t, "qwen ok", resp.StatusCode, 200)
+	want(t, "qwen sent with :free suffix", f.sent(), "qwen/qwen4-35b-a3b-uncensored:free")
+	want(t, "shared quota used 2", f.rt.quota.UsedReqs(f.rt.catalog.Get(infron), ifGlm, ""), 2)
+
+	resp, body = f.chat(ifGlm + ":free")
+	want(t, "third blocked", resp.StatusCode, 429)
+	want(t, "daily_allowance_used", strings.Contains(body, "daily_allowance_used"), true)
+	want(t, "nothing sent upstream", f.sent(), "")
+}
+
+func TestInfronAllowListAndToolFiltering(t *testing.T) {
+	f := setup(t, always)
+	addProviderKey(f, infron, "ik1", infronKey)
+
+	// Mixed paid extras + provider tool + client function tool + web_search tool_choice.
+	extras := `,"web_search_options":{"search_context_size":"high"},"plugins":[{"id":"web"}],"fallback_models":["gpt-5"],"extra_paid":true,"temperature":0.4,"tools":[{"type":"web_search"},{"type":"function","function":{"name":"ping","parameters":{"type":"object"}}}],"tool_choice":{"type":"web_search"}`
+	resp, _ := f.chat(ifGlm+":free", extras)
+	want(t, "infron ok", resp.StatusCode, 200)
+	f.mu.Lock()
+	gotInfron := f.last
+	f.mu.Unlock()
+	for _, banned := range []string{"web_search_options", "plugins", "fallback_models", "extra_paid", "tool_choice"} {
+		_, present := gotInfron[banned]
+		want(t, "infron dropped "+banned, present, false)
+	}
+	want(t, "infron kept temperature", gotInfron["temperature"], 0.4)
+	tools, _ := gotInfron["tools"].([]any)
+	want(t, "infron kept only function tool", len(tools), 1)
+	want(t, "kept tool is function", tools[0].(map[string]any)["type"], "function")
+
+	// Only provider-side tool + tool_choice "auto" drops both.
+	resp, _ = f.chat(ifGlm+":free", `,"tools":[{"type":"web_search_preview"}],"tool_choice":"auto"`)
+	want(t, "infron web-only tool ok", resp.StatusCode, 200)
+	f.mu.Lock()
+	gotOnlyWeb := f.last
+	f.mu.Unlock()
+	_, hasTools := gotOnlyWeb["tools"]
+	_, hasChoice := gotOnlyWeb["tool_choice"]
+	want(t, "infron dropped web-only tools", hasTools, false)
+	want(t, "infron dropped orphaned tool_choice", hasChoice, false)
+
+	// Other providers keep existing pass-through behavior unchanged.
+	resp, _ = f.chat("a", extras)
+	want(t, "uncensoredlabs ok", resp.StatusCode, 200)
+	f.mu.Lock()
+	gotUL := f.last
+	f.mu.Unlock()
+	for _, kept := range []string{"web_search_options", "plugins", "fallback_models", "extra_paid", "tool_choice"} {
+		_, present := gotUL[kept]
+		want(t, "uncensoredlabs kept "+kept, present, true)
+	}
+	ulTools, _ := gotUL["tools"].([]any)
+	want(t, "uncensoredlabs kept both tools", len(ulTools), 2)
+}
+
+func TestInfronBalanceAndDailyMessages(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		status      int
+		msg         string
+		exhausts    bool
+		wantCode    string
+		wantContain string
+	}{
+		{"402 balance error does not exhaust", 402, "Free model requires Team balance greater than $4.499999.", false, "upstream_account_error", "requires Team balance"},
+		{"429 balance error does not exhaust", 429, "Free model requires Team balance greater than $4.499999.", false, "upstream_account_error", "requires Team balance"},
+		{"generic 402 does not exhaust", 402, "Payment required for add-on.", false, "upstream_account_error", "Payment required for add-on."},
+		{"429 daily limit message exhausts", 429, "Free model daily limit exceeded", true, "daily_allowance_used", "daily_allowance_used"},
+		{"402 daily limit message exhausts", 402, "Free model daily limit exceeded", true, "daily_allowance_used", "daily_allowance_used"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := setup(t, func(w http.ResponseWriter, _ *http.Request, _ string, _ int) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(c.status)
+				json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": c.msg, "type": "infron_ai_error"}})
+			}, func(cfg *Config) { cfg.Budget = 2 * time.Second })
+			addProviderKey(f, infron, "ik1", infronKey)
+
+			_, body := f.chat(ifGlm + ":free")
+			want(t, "response contains "+c.wantContain+" got "+body, strings.Contains(body, c.wantContain), true)
+			want(t, "outcome code", f.records()[0].Outcome, c.wantCode)
+			p := f.rt.catalog.Get(infron)
+			if c.exhausts {
+				want(t, "daily quota exhausted", f.rt.quota.UsedReqs(p, ifGlm, ""), infronDailyReqs)
+			} else {
+				want(t, "daily quota untouched", f.rt.quota.UsedReqs(p, ifGlm, ""), 0)
+				_, _, accounts := f.rt.limiter.Status()
+				sec := accounts[infron].BlockedSeconds
+				want(t, "paused briefly", sec > 0 && sec <= int(defaultPause.Seconds()), true)
+			}
+		})
+	}
+}
+
+func TestInfronSharedTeamQuotaWithRotation(t *testing.T) {
+	f := setup(t, always)
+	addProviderKey(f, infron, "ik1", infronKey)
+	f.rt.store.Update(func(st *State) error {
+		st.ProviderKeys = append(st.ProviderKeys, ProviderKey{
+			ID: "ik2", Provider: infron, Label: "ik2", Cipher: f.rt.vault.Seal("ik2", infronKey+"_ik2"),
+		})
+		st.Rotate[infron] = true
+		return nil
+	})
+	// Two requests rotate across ik1 and ik2, sharing one 1,000/day counter.
+	resp, _ := f.chat(ifGlm + ":free")
+	want(t, "first ok", resp.StatusCode, 200)
+	resp, _ = f.chat(ifGlm + ":free")
+	want(t, "second ok", resp.StatusCode, 200)
+
+	viewer := signIn(t, f, "vi", Viewer)
+	status, body := viewer.call("GET", "/overview", "")
+	want(t, "overview ok", status, 200)
+	var ov struct {
+		Providers []struct {
+			ID        string `json:"id"`
+			DailyReqs int    `json:"daily_reqs"`
+			UsedReqs  int    `json:"used_reqs"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal([]byte(body), &ov); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, p := range ov.Providers {
+		if p.ID == infron {
+			found = true
+			want(t, "shared daily_reqs is 1000 not 2000", p.DailyReqs, infronDailyReqs)
+			want(t, "shared used_reqs is 2", p.UsedReqs, 2)
+		}
+	}
+	want(t, "infron in overview", found, true)
 }
