@@ -50,7 +50,16 @@ func (f *fixture) sent() string {
 
 const providerKey = "ul_test_provider_key_1234"
 const inferwayKey = "iw_test_provider_key_5678"
+const kitaniKey = "kt_test_provider_key_9012"
+const meganovaKey = "mn_test_provider_key_3456"
+const electronhubKey = "eh_test_provider_key_7890"
 const iwModel = "qwen/qwen4-35b-a3b-uncensored"
+const ktAbliterated = "kitani/qwen/qwen4-35b-a3b-abliterated"
+const ktUncensored = "kitani/qwen/qwen4-35b-a3b-uncensored"
+const ktQwen38 = "kitani/qwen/qwen3.8-27b-uncensored"
+const mnSapphira = "BruhzWater/Sapphira-L3.3-70b-0.1"
+const mnNevoria = "Steelskull/L3.3-MS-Nevoria-70b"
+const ehHermes = "hermes-4-70b"
 
 func setup(t *testing.T, answer reply, change ...func(*Config)) *fixture {
 	t.Helper()
@@ -58,8 +67,15 @@ func setup(t *testing.T, answer reply, change ...func(*Config)) *fixture {
 	calls := 0
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wantKey := providerKey
-		if strings.HasPrefix(r.URL.Path, "/inf/") {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/inf/"):
 			wantKey = inferwayKey
+		case strings.HasPrefix(r.URL.Path, "/kit/"):
+			wantKey = kitaniKey
+		case strings.HasPrefix(r.URL.Path, "/mn/"):
+			wantKey = meganovaKey
+		case strings.HasPrefix(r.URL.Path, "/eh/"):
+			wantKey = electronhubKey
 		}
 		switch r.URL.Path {
 		case "/inf/v1/models": // public, but a wrong key is refused
@@ -71,6 +87,15 @@ func setup(t *testing.T, answer reply, change ...func(*Config)) *fixture {
 			return
 		case "/inf/v1/usage": // console API: API keys are refused
 			w.WriteHeader(401)
+			return
+		case "/kit/v1/models":
+			io.WriteString(w, `{"data":[{"id":"qwen/qwen4-35b-a3b"},{"id":"qwen/qwen4-35b-a3b-abliterated"},{"id":"qwen/qwen4-35b-a3b-uncensored"},{"id":"qwen/qwen3.8-27b-uncensored"}]}`)
+			return
+		case "/mn/v1/models":
+			io.WriteString(w, `{"data":[{"id":"meganova-ai/manta-mini-1.0"},{"id":"`+mnSapphira+`"},{"id":"`+mnNevoria+`"},{"id":"FallenMerick/MN-Violet-Lotus-12B"},{"id":"Sao10K/L3-70B-Euryale-v2.1"},{"id":"Sao10K/L3-8B-Stheno-v3.2"}]}`)
+			return
+		case "/eh/v1/models":
+			io.WriteString(w, `{"data":[{"id":"hermes-4-70b:free"},{"id":"gpt-6-luna:free"}]}`)
 			return
 		case "/v1/models":
 			io.WriteString(w, catalogJSON)
@@ -104,6 +129,7 @@ func setup(t *testing.T, answer reply, change ...func(*Config)) *fixture {
 
 	cfg := DefaultConfig()
 	cfg.UncensoredLabsURL, cfg.InferwayURL = up.URL+"/v1", up.URL+"/inf/v1"
+	cfg.KitaniURL, cfg.MegaNovaURL, cfg.ElectronHubURL = up.URL+"/kit/v1", up.URL+"/mn/v1", up.URL+"/eh/v1"
 	cfg.SharedLimit = false
 	cfg.QueueTimeout = 3 * time.Second
 	for _, c := range change {
@@ -119,9 +145,6 @@ func setup(t *testing.T, answer reply, change ...func(*Config)) *fixture {
 		t.Fatal(err)
 	}
 	f.rt.limiter = NewLimiter(time.Minute, cfg.QueueMax)
-	if err := f.rt.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
 	err = f.rt.store.Update(func(st *State) error {
 		st.Agents["one"] = Agent{KeyHash: hashToken(f.key)}
 		st.ProviderKeys = []ProviderKey{{ID: "k1", Provider: uncensoredLabs, Label: "main", Cipher: vault.Seal("k1", providerKey)}}
@@ -130,6 +153,9 @@ func setup(t *testing.T, answer reply, change ...func(*Config)) *fixture {
 		return nil
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.rt.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(f.rt.Handler())

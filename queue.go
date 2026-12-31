@@ -19,6 +19,7 @@ type bucket struct {
 	rpm, concurrency, inflight int
 	starts                     []time.Time
 	blockedUntil               time.Time
+	proxyBlockedUntil          time.Time // rotating key paused after proxy failure
 	limitedUntil               time.Time // a model on a key: resting after "too many"
 	account                    string    // the provider, for model buckets
 	strikes                    int       // limits hit since a rotating key last answered
@@ -26,6 +27,8 @@ type bucket struct {
 	held      int
 	heldUntil time.Time
 }
+
+func (b *bucket) blocked() time.Time { return later(b.blockedUntil, b.proxyBlockedUntil) }
 
 // ready reports whether a request may start now. If not, wait is the time until
 // it might; zero means "when a running request finishes".
@@ -35,8 +38,8 @@ func (b *bucket) ready(now time.Time, window time.Duration) (ok bool, wait time.
 		old++
 	}
 	b.starts = slices.Delete(b.starts, 0, old)
-	if now.Before(b.blockedUntil) {
-		wait = b.blockedUntil.Sub(now)
+	if until := b.blocked(); now.Before(until) {
+		wait = until.Sub(now)
 	}
 	if n := len(b.starts) - b.rpm; n >= 0 {
 		wait = max(wait, window-now.Sub(b.starts[n]))
@@ -237,6 +240,62 @@ func later(a, b time.Time) time.Time {
 	return a
 }
 
+// BlockProxy pauses a rotating key briefly after a proxy failure without
+// disturbing provider-asked rate-limit rests.
+func (l *Limiter) BlockProxy(lane string, d time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b := l.keyBucket(lane)
+	if b != nil {
+		b.proxyBlockedUntil = later(b.proxyBlockedUntil, time.Now().Add(d))
+	}
+	l.dispatch()
+}
+
+// WakeProxies clears proxy-caused pauses on all buckets, or only on the given
+// account buckets and their lanes, leaving provider-asked rests intact.
+func (l *Limiter) WakeProxies(accounts ...string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	clear := func(b *bucket) {
+		if b != nil {
+			b.proxyBlockedUntil = time.Time{}
+		}
+	}
+	if len(accounts) == 0 {
+		for _, b := range l.models {
+			clear(b)
+		}
+		for _, a := range l.accounts {
+			clear(a)
+		}
+		l.dispatch()
+		return
+	}
+	for _, acc := range accounts {
+		clear(l.accounts[acc])
+		for _, b := range l.models {
+			if b.account == acc {
+				clear(b)
+			}
+		}
+	}
+	l.dispatch()
+}
+
+// Ready returns the lanes that can start a request immediately.
+func (l *Limiter) Ready(lanes []string) (ready []string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	for _, lane := range lanes {
+		if ok, _ := l.ready(lane, now); ok {
+			ready = append(ready, lane)
+		}
+	}
+	return ready
+}
+
 // Open leaves out the lanes that are resting until after the given time, which a
 // request cannot wait for.
 func (l *Limiter) Open(lanes []string, by time.Time) (open []string) {
@@ -244,10 +303,10 @@ func (l *Limiter) Open(lanes []string, by time.Time) (open []string) {
 	defer l.mu.Unlock()
 	for _, lane := range lanes {
 		b := l.models[lane]
-		if b == nil || b.blockedUntil.After(by) {
+		if b == nil || b.blocked().After(by) {
 			continue
 		}
-		if a := l.accounts[b.account]; a != nil && a.blockedUntil.After(by) {
+		if a := l.accounts[b.account]; a != nil && a.blocked().After(by) {
 			continue
 		}
 		open = append(open, lane)
@@ -262,7 +321,7 @@ func (l *Limiter) Wake(model string) {
 	defer l.mu.Unlock()
 	wake := func(b *bucket) {
 		if b != nil {
-			b.blockedUntil, b.limitedUntil, b.heldUntil, b.strikes = time.Time{}, time.Time{}, time.Time{}, 0
+			b.blockedUntil, b.proxyBlockedUntil, b.limitedUntil, b.heldUntil, b.strikes = time.Time{}, time.Time{}, time.Time{}, time.Time{}, 0
 		}
 	}
 	for name, b := range l.models {
@@ -453,7 +512,7 @@ func (l *Limiter) Status() (waiting int, limits, accounts map[string]LimitStatus
 	now := time.Now()
 	stat := func(b *bucket) LimitStatus {
 		b.ready(now, l.window) // drops expired starts
-		return LimitStatus{b.inflight, len(b.starts), b.rpm, b.concurrency, int(max(0, b.blockedUntil.Sub(now)).Seconds())}
+		return LimitStatus{b.inflight, len(b.starts), b.rpm, b.concurrency, int(max(0, b.blocked().Sub(now)).Seconds())}
 	}
 	limits = map[string]LimitStatus{}
 	for m, b := range l.models {

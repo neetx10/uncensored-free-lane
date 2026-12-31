@@ -411,6 +411,7 @@ func (rt *Router) adminRoutes(mux *http.ServeMux) {
 	})
 
 	handle("GET /overview", Viewer, rt.overview)
+	handle("GET /providers", Viewer, rt.providers)
 	handle("GET /logs", Viewer, func(c *adminContext) (any, error) {
 		q := c.r.URL.Query()
 		agent, model, problems := q.Get("agent"), q.Get("model"), q.Get("errors") == "1"
@@ -452,6 +453,38 @@ func (rt *Router) adminRoutes(mux *http.ServeMux) {
 	rt.modelRoutes(handle)
 	rt.keyRoutes(handle)
 	rt.userRoutes(handle)
+}
+
+func (rt *Router) providers(c *adminContext) (any, error) {
+	out := []map[string]any{}
+	for _, p := range rt.catalog.list {
+		count := 0
+		for _, k := range c.st.ProviderKeys {
+			if k.Provider == p.ID {
+				count++
+			}
+		}
+		out = append(out, map[string]any{
+			"id":                 p.ID,
+			"name":               p.Name,
+			"handle":             "#" + p.ID,
+			"base_url":           p.base,
+			"signup_url":         p.signupURL,
+			"key_count":          count,
+			"active_key_id":      c.st.Active[p.ID],
+			"rotating":           c.st.Rotate[p.ID],
+			"spend_stop":         c.st.SpendStop[p.ID],
+			"needs_free_confirm": p.tierHeader == "",
+			"confirm_text":       p.confirmText,
+			"limit_note":         p.limitNote,
+			"note":               p.note,
+			"daily_tokens":       p.dailyTokens,
+			"daily_reqs":         p.dailyReqs,
+			"per_model_daily":    p.perModelDaily,
+			"reset_hour_utc":     p.resetHourUTC,
+		})
+	}
+	return out, nil
 }
 
 func (rt *Router) overview(c *adminContext) (any, error) {
@@ -521,12 +554,22 @@ func (rt *Router) overview(c *adminContext) (any, error) {
 			first = 0
 		}
 		h := rt.health.Snapshot(m.ID)
+		p := rt.catalog.Get(m.Provider)
+		mDailyReqs, mUsedReqs := 0, 0
+		if p != nil && p.perModelDaily && p.dailyReqs > 0 {
+			keys := keysFor(c.st, m.Provider)
+			mDailyReqs = p.dailyReqs * max(len(keys), 1)
+			for _, key := range keys {
+				mUsedReqs += rt.quota.UsedReqs(p, m.ID, key)
+			}
+		}
 		models = append(models, map[string]any{
 			"id": m.ID, "provider": m.Provider, "enabled": !c.st.Disabled[m.ID],
 			"has_key": len(keysFor(c.st, m.Provider)) > 0, "context": m.Free.MaxContext,
 			"limits": sum(limits, m.ID, m.Provider), "failures": h.Failures, "last_error": h.LastError,
 			"cooldown_seconds": int(max(0, time.Until(h.Until)).Seconds()),
 			"resting_seconds":  first,
+			"daily_reqs":       mDailyReqs, "used_reqs": mUsedReqs,
 		})
 	}
 	providers := []map[string]any{}
@@ -548,14 +591,23 @@ func (rt *Router) overview(c *adminContext) (any, error) {
 		if c.st.Rotate[p.ID] && len(keys) > 0 {
 			active = strconv.Itoa(len(keys)) + " keys in turn"
 		}
-		used := 0
+		used, usedReqs, dailyReqs := 0, 0, 0
 		for _, key := range keys {
-			used += rt.quota.Used(scoped(p.ID, key))
+			used += rt.quota.UsedDay(scoped(p.ID, key), p.resetHourUTC)
+			if !p.perModelDaily && p.dailyReqs > 0 {
+				usedReqs += rt.quota.UsedReqs(p, "", key)
+			}
+		}
+		if !p.perModelDaily && p.dailyReqs > 0 {
+			dailyReqs = p.dailyReqs * max(len(keys), 1)
 		}
 		providers = append(providers, map[string]any{
 			"id": p.ID, "name": p.Name, "active_key": active, "rotate": c.st.Rotate[p.ID],
 			"spend_stop": c.st.SpendStop[p.ID], "account": sum(accounts, p.ID, p.ID),
 			"daily_tokens": p.dailyTokens * max(len(keys), 1), "used_tokens": used,
+			"daily_reqs": dailyReqs, "used_reqs": usedReqs,
+			"per_model_daily": p.perModelDaily, "per_model_reqs": p.dailyReqs,
+			"reset_hour_utc": p.resetHourUTC,
 		})
 	}
 	names := make([]string, 0, len(c.st.Agents))
@@ -669,6 +721,7 @@ func (rt *Router) modelRoutes(handle handleFunc) {
 	})
 	handle("POST /keys/proxy/wake", Operator, func(c *adminContext) (any, error) {
 		rt.proxyDown.Clear()
+		rt.limiter.WakeProxies()
 		rt.audit.Write(Audit{time.Now(), c.user, "retried failed proxies", ""})
 		return nil, nil
 	})
@@ -797,7 +850,7 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 		if proxyHost != "" {
 			target += " via " + proxyHost
 		}
-		return nil, rt.change(c, "added provider key", target, func(st *State) error {
+		err = rt.change(c, "added provider key", target, func(st *State) error {
 			have := 0
 			for _, k := range st.ProviderKeys {
 				if k.Provider == p.ID {
@@ -815,6 +868,10 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 			}
 			return nil
 		})
+		if err == nil {
+			rt.refreshIfEmpty(c.r.Context(), p.ID)
+		}
+		return nil, err
 	})
 	find := func(st *State, id string) int {
 		return slices.IndexFunc(st.ProviderKeys, func(k ProviderKey) bool { return k.ID == id })
@@ -891,12 +948,13 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 		if proxy != nil {
 			action = "set provider key proxy"
 		}
-		target := ""
+		target, provider := "", ""
 		err = rt.store.Update(func(st *State) error {
 			i := find(st, id)
 			if i < 0 {
 				return missing("key")
 			}
+			provider = st.ProviderKeys[i].Provider
 			target = st.ProviderKeys[i].Label
 			if proxy != nil {
 				target += " -> " + proxyHost
@@ -912,6 +970,7 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 		if err != nil {
 			return nil, err
 		}
+		rt.limiter.WakeProxies(scoped(provider, id), provider)
 		rt.audit.Write(Audit{time.Now(), c.user, action, target})
 		return map[string]any{"proxy": proxyHost}, nil
 	})
@@ -927,10 +986,14 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 		if in.On {
 			action = "turned key rotation on"
 		}
-		return nil, rt.change(c, action, in.Provider, func(st *State) error {
+		err := rt.change(c, action, in.Provider, func(st *State) error {
 			st.Rotate[in.Provider] = in.On
 			return nil
 		})
+		if err == nil && in.On {
+			rt.refreshIfEmpty(c.r.Context(), in.Provider)
+		}
+		return nil, err
 	})
 	handle("POST /keys/{id}/activate", Admin, func(c *adminContext) (any, error) {
 		id := c.r.PathValue("id")
@@ -938,7 +1001,7 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 		if i < 0 {
 			return nil, missing("key")
 		}
-		return nil, rt.change(c, "switched active provider key", c.st.ProviderKeys[i].Label, func(st *State) error {
+		err := rt.change(c, "switched active provider key", c.st.ProviderKeys[i].Label, func(st *State) error {
 			i := find(st, id)
 			if i < 0 {
 				return missing("key")
@@ -946,6 +1009,10 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 			st.Active[st.ProviderKeys[i].Provider] = id
 			return nil
 		})
+		if err == nil {
+			rt.refreshIfEmpty(c.r.Context(), c.st.ProviderKeys[i].Provider)
+		}
+		return nil, err
 	})
 	handle("DELETE /keys/{id}", Admin, func(c *adminContext) (any, error) {
 		id := c.r.PathValue("id")

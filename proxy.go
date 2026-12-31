@@ -39,6 +39,10 @@ const (
 var defaultOrder = []string{
 	"qwen4-35b-a3b-abliterated", "muse-glimmer-1.5-abliterated", "mistral-5-nano-abliterated",
 	"qwen/qwen4-35b-a3b-uncensored",
+	"kitani/qwen/qwen4-35b-a3b-abliterated", "kitani/qwen/qwen4-35b-a3b-uncensored", "kitani/qwen/qwen3.8-27b-uncensored",
+	"hermes-4-70b",
+	"BruhzWater/Sapphira-L3.3-70b-0.1", "Steelskull/L3.3-MS-Nevoria-70b", "FallenMerick/MN-Violet-Lotus-12B",
+	"Sao10K/L3-70B-Euryale-v2.1", "Sao10K/L3-8B-Stheno-v3.2",
 }
 
 type Config struct {
@@ -49,11 +53,15 @@ type Config struct {
 	QueueMax       int
 	SharedLimit    bool // hold UncensoredLabs models to one account budget
 
-	UncensoredLabsURL, InferwayURL string
-	InferwayDailyTokens            int
-	HourlyLimit                    int
-	TrustProxy                     bool
-	MaxBody, MaxHeld               int64
+	UncensoredLabsURL, InferwayURL         string
+	KitaniURL, MegaNovaURL, ElectronHubURL string
+	InferwayDailyTokens                    int
+	KitaniDailyReqs                        int
+	MegaNovaDailyReqs                      int
+	ElectronHubDailyReqs                   int
+	HourlyLimit                            int
+	TrustProxy                             bool
+	MaxBody, MaxHeld                       int64
 }
 
 func DefaultConfig() Config {
@@ -61,8 +69,12 @@ func DefaultConfig() Config {
 		QueueTimeout: 30 * time.Second, FirstReply: 40 * time.Second, NonStreamLimit: 60 * time.Second,
 		Budget: 80 * time.Second, QueueMax: 20, SharedLimit: true, HourlyLimit: 300,
 		UncensoredLabsURL: "https://uncensoredlabs.dev/v1", InferwayURL: "https://api.inferway.ai/v1",
-		InferwayDailyTokens: inferwayDailyTokens,
-		MaxBody:             10 << 20, MaxHeld: 40 << 20,
+		KitaniURL: "https://api.kitani.ai/v1", MegaNovaURL: "https://api.meganova.ai/v1", ElectronHubURL: "https://api.electronhub.ai/v1",
+		InferwayDailyTokens:  inferwayDailyTokens,
+		KitaniDailyReqs:      kitaniDailyReqs,
+		MegaNovaDailyReqs:    megaNovaDailyReqs,
+		ElectronHubDailyReqs: electronHubDailyReqs,
+		MaxBody:              10 << 20, MaxHeld: 40 << 20,
 	}
 }
 
@@ -109,9 +121,18 @@ func (rt *Router) ordered(st *State) []Model {
 	return free
 }
 
-// Refresh reloads the model list and records what changed.
+// Refresh reloads model lists for providers that have keys configured, and
+// records what changed.
 func (rt *Router) Refresh(ctx context.Context) error {
-	added, removed, err := rt.catalog.Refresh(ctx) // err: some list failed
+	st, err := rt.store.View()
+	if err != nil {
+		return err
+	}
+	return rt.refresh(ctx, func(id string) bool { return len(keysFor(st, id)) > 0 })
+}
+
+func (rt *Router) refresh(ctx context.Context, wanted func(id string) bool) error {
+	added, removed, err := rt.catalog.Refresh(ctx, wanted) // err: some list failed
 	for _, p := range rt.catalog.list {
 		if p.ID != uncensoredLabs || rt.cfg.SharedLimit {
 			rt.limiter.SetAccount(p.ID, p.rpm, p.conc)
@@ -128,6 +149,18 @@ func (rt *Router) Refresh(ctx context.Context) error {
 		rt.audit.Write(Audit{time.Now(), "system", "free model removed", m})
 	}
 	return err
+}
+
+func (rt *Router) refreshIfEmpty(ctx context.Context, provider string) {
+	free, _ := rt.catalog.Free()
+	if slices.ContainsFunc(free, func(m Model) bool { return m.Provider == provider }) {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := rt.refresh(rctx, func(id string) bool { return id == provider }); err != nil {
+		slog.Warn("model list refresh failed", "provider", provider, "err", err)
+	}
 }
 
 type agentKey struct{}
@@ -154,26 +187,43 @@ func (rt *Router) agentAuth(next func(http.ResponseWriter, *http.Request, string
 	}
 }
 
-func modelJSON(m Model) map[string]any {
+func (rt *Router) modelJSON(m Model) map[string]any {
 	return map[string]any{
-		"id": publicID(m), "object": "model", "owned_by": m.OwnedBy, "name": m.Name,
+		"id": rt.publicID(m), "object": "model", "owned_by": m.OwnedBy, "name": m.Name,
 		"context_length": m.Free.MaxContext, "max_output_tokens": m.Free.MaxOutput, "capabilities": m.Capabilities,
 	}
 }
 
 // publicID is the model name agents see.
-func publicID(m Model) string {
-	if m.Provider == uncensoredLabs {
-		return m.ID + ":free"
+func (rt *Router) publicID(m Model) string {
+	if p := rt.catalog.Get(m.Provider); p != nil && p.suffix != "" {
+		return m.ID + p.suffix
 	}
 	return m.ID
 }
 
-// autoJSON advertises the smallest limits, so a conversation still fits after
-// switching models.
-func autoJSON(models []Model) map[string]any {
-	context, output := models[0].Free.MaxContext, models[0].Free.MaxOutput
+// autoModels leaves manual-only (small-context) providers out of auto-free when
+// at least one larger provider model is available, so they do not shrink
+// auto-free's advertised context or output limits.
+func (rt *Router) autoModels(models []Model) []Model {
+	var primary []Model
 	for _, m := range models {
+		if p := rt.catalog.Get(m.Provider); p == nil || !p.manualOnly {
+			primary = append(primary, m)
+		}
+	}
+	if len(primary) > 0 {
+		return primary
+	}
+	return models
+}
+
+// autoJSON advertises the smallest limits among auto-free models, so a
+// conversation still fits after switching models.
+func (rt *Router) autoJSON(models []Model) map[string]any {
+	pool := rt.autoModels(models)
+	context, output := pool[0].Free.MaxContext, pool[0].Free.MaxOutput
+	for _, m := range pool {
 		context, output = min(context, m.Free.MaxContext), min(output, m.Free.MaxOutput)
 	}
 	return map[string]any{"id": autoModel, "object": "model", "owned_by": "freelane", "name": "Any free model",
@@ -184,10 +234,10 @@ func (rt *Router) listModels(w http.ResponseWriter, _ *http.Request, _ string, s
 	data := []any{}
 	models := rt.models(st)
 	if len(models) > 0 {
-		data = append(data, autoJSON(models))
+		data = append(data, rt.autoJSON(models))
 	}
 	for _, m := range models {
-		data = append(data, modelJSON(m))
+		data = append(data, rt.modelJSON(m))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
@@ -196,12 +246,12 @@ func (rt *Router) getModel(w http.ResponseWriter, r *http.Request, _ string, st 
 	id := r.PathValue("id")
 	models := rt.models(st)
 	if id == autoModel && len(models) > 0 {
-		writeJSON(w, http.StatusOK, autoJSON(models))
+		writeJSON(w, http.StatusOK, rt.autoJSON(models))
 		return
 	}
 	for _, m := range models {
 		if m.ID == strings.TrimSuffix(id, ":free") {
-			writeJSON(w, http.StatusOK, modelJSON(m))
+			writeJSON(w, http.StatusOK, rt.modelJSON(m))
 			return
 		}
 	}
@@ -330,11 +380,14 @@ func (rt *Router) forward(w http.ResponseWriter, r *http.Request, agent string, 
 	}
 	c.exact = req.Model != autoModel
 	// Drop models whose keys have no daily allowance left.
+	beforeQuota := slices.Clone(candidates)
 	usable := rt.lanes(st, candidates, req, nil)
 	candidates = slices.DeleteFunc(candidates, func(m string) bool { return !hasLane(usable, m) })
 	if len(candidates) == 0 {
-		setRetryAfter(w, time.Until(time.Now().UTC().Truncate(24*time.Hour).Add(24*time.Hour)))
-		writeError(w, http.StatusTooManyRequests, "daily_allowance_used", "Today's free allowance is used up. It resets at 00:00 UTC.")
+		resetAt := rt.soonestReset(beforeQuota)
+		setRetryAfter(w, time.Until(resetAt))
+		msg := "Today's free allowance is used up. It resets at " + resetAt.Format("15:04 UTC") + "."
+		writeError(w, http.StatusTooManyRequests, "daily_allowance_used", msg)
 		c.rec.Status, c.rec.Outcome = http.StatusTooManyRequests, "daily_allowance_used"
 		rt.record(c, started)
 		return
@@ -468,6 +521,30 @@ func (rt *Router) forward(w http.ResponseWriter, r *http.Request, agent string, 
 	rt.giveUp(w, c, last)
 }
 
+// soonestReset returns the earliest UTC daily reset among the given models.
+func (rt *Router) soonestReset(models []string) time.Time {
+	free, _ := rt.catalog.Free()
+	var soonest time.Time
+	for _, id := range models {
+		i := slices.IndexFunc(free, func(m Model) bool { return m.ID == id })
+		if i < 0 {
+			continue
+		}
+		p := rt.catalog.Get(free[i].Provider)
+		if p == nil || (p.dailyTokens <= 0 && p.dailyReqs <= 0) {
+			continue
+		}
+		t := nextReset(p.resetHourUTC)
+		if soonest.IsZero() || t.Before(soonest) {
+			soonest = t
+		}
+	}
+	if soonest.IsZero() {
+		return nextReset(0)
+	}
+	return soonest
+}
+
 // roomierThan reports whether any of the models has a larger context than the
 // given one.
 func (rt *Router) roomierThan(model string, models []string) bool {
@@ -548,6 +625,9 @@ func (rt *Router) proxyUp(st *State, lanes []string) []string {
 		return rt.proxyRestLeft(keyProxy(st, free[i].Provider, key)) > 0
 	})
 	if len(up) == 0 {
+		return lanes
+	}
+	if len(up) < len(lanes) && len(rt.limiter.Ready(up)) == 0 && len(rt.limiter.Ready(lanes)) > 0 {
 		return lanes
 	}
 	return up
@@ -649,7 +729,7 @@ func (rt *Router) candidates(st *State, req *Request) (ids []string, status int,
 		return nil, http.StatusBadRequest, "model_not_free", "That model is not available on the free tier. Use " + autoModel + " or a model from /v1/models."
 	}
 	largest := 0
-	for _, m := range models {
+	for _, m := range rt.autoModels(models) {
 		largest = max(largest, m.Free.MaxContext)
 		if req.Context <= m.Free.MaxContext &&
 			(!req.Tools || slices.Contains(m.Capabilities, "tools")) &&
@@ -704,6 +784,7 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 		return skip, &failure{status: http.StatusServiceUnavailable, code: "model_gone", drop: []string{model}}
 	}
 	maxOutput, provider := free[i].Free.MaxOutput, rt.catalog.Get(free[i].Provider)
+	upstreamModel := free[i].UpstreamID() + provider.suffix
 	// all of this provider's models, for problems with its account
 	var siblings []string
 	for _, m := range free {
@@ -724,7 +805,7 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 		return skip, f
 	}
 
-	var connected, reused atomic.Bool
+	var connected, reused, wrote atomic.Bool
 	var handshakes atomic.Int32
 	trace := &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
@@ -732,6 +813,7 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 			reused.Store(info.Reused)
 		},
 		TLSHandshakeStart: func() { handshakes.Add(1) },
+		WroteRequest:      func(info httptrace.WroteRequestInfo) { wrote.Store(info.Err == nil) },
 	}
 	ctx, cancel := context.WithCancel(httptrace.WithClientTrace(withProxy(r.Context(), proxy), trace))
 	defer cancel()
@@ -744,7 +826,7 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 	defer timer.Stop()
 
 	newRequest := func() (*http.Request, error) {
-		body, length := c.Body(model+provider.suffix, maxOutput)
+		body, length := c.Body(upstreamModel, maxOutput)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, provider.base+c.Path, body)
 		if err != nil {
 			return nil, err
@@ -782,7 +864,7 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 		noteReason(http.StatusBadGateway, "proxy_failed", reason)
 		rt.restProxy(keyProxy(c.st, provider.ID, keyID))
 		if keyID != "" {
-			rt.limiter.Block(lane, defaultPause, true)
+			rt.limiter.BlockProxy(lane, defaultPause)
 			return skip, &failure{status: http.StatusBadGateway, code: "proxy_failed", dropKey: keyID}
 		}
 		return skip, &failure{status: http.StatusBadGateway, code: "proxy_failed", drop: siblings}
@@ -812,23 +894,39 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 	settle := rt.quota.Reserve(provider, scoped(provider.ID, keyID), guess)
 	spent := guess // kept when the real number is unknown
 	defer func() { settle(spent) }()
+	settleReq := rt.quota.ReserveReq(provider, model, keyID)
+	countReq := true
+	defer func() { settleReq(countReq) }()
 	resp, err := rt.catalog.client.Do(req)
 	// A kept connection may have died since, at the proxy's end or the
-	// provider's. Trying once on a new one tells which; free requests cost nothing.
+	// provider's. Trying once on a new one tells which; if the first request was
+	// written out, keep its reservation so both sends count against daily quotas.
 	if err != nil && proxy != nil && reused.Load() && r.Context().Err() == nil && !timedOut.Load() {
 		if again, buildErr := newRequest(); buildErr == nil {
+			if wrote.Load() {
+				settle(guess)
+				settleReq(true)
+			} else {
+				settle(0)
+				settleReq(false)
+			}
+			settle = rt.quota.Reserve(provider, scoped(provider.ID, keyID), guess)
+			settleReq = rt.quota.ReserveReq(provider, model, keyID)
 			connected.Store(false)
 			handshakes.Store(0)
+			wrote.Store(false)
 			req = again
 			resp, err = rt.catalog.fresh().Do(req)
 		}
 	}
 	if err != nil {
-		spent = 0
+		spent, countReq = 0, false
 		if proxy != nil && r.Context().Err() == nil && !connected.Load() && !pastProxy(err, proxy, req, handshakes.Load()) {
 			msg := redactProxyErr(err, proxy)
 			if timedOut.Load() {
 				msg = "timed out"
+			} else if upstreamUnreachableViaProxy(err, proxy) {
+				msg = "the proxy could not reach the provider (" + msg + ")"
 			}
 			return proxyFailed(msg)
 		}
@@ -838,11 +936,13 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 
 	if proxy != nil && req.URL.Scheme == "http" && resp.StatusCode == http.StatusProxyAuthRequired {
 		settle(0)
+		settleReq(false)
 		return proxyFailed("rejected credentials (407)")
 	}
 
 	if resp.StatusCode/100 != 2 {
 		settle(0)
+		settleReq(false)
 		return rt.refused(w, c, lane, provider, siblings, resp, note, fail)
 	}
 	if provider.tierHeader != "" && resp.Header.Get(provider.tierHeader) != "free" {
@@ -881,7 +981,7 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 			return fail(http.StatusBadGateway, "invalid_reply", 0, nil)
 		}
 		if code := replyError(reply); code != "" {
-			spent = 0
+			spent, countReq = 0, false
 			return fail(http.StatusBadGateway, code, 0, nil)
 		}
 		timer.Stop()
@@ -944,11 +1044,43 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 	return answered, nil
 }
 
+// upstreamUnreachableViaProxy reports whether a proxy's own reply indicates it
+// could not reach the provider (rather than the proxy itself being broken).
+func upstreamUnreachableViaProxy(err error, proxy *url.URL) bool {
+	var ue *url.Error
+	cause := err
+	if errors.As(err, &ue) {
+		cause = ue.Err
+	}
+	msg := strings.ToLower(strings.TrimSpace(cause.Error()))
+	switch proxy.Scheme {
+	case "http", "https":
+		switch msg {
+		case "bad gateway", "service unavailable", "gateway timeout", "gateway time-out":
+			return true
+		}
+	case "socks5", "socks5h":
+		for _, s := range []string{
+			"unknown error network unreachable",
+			"unknown error host unreachable",
+			"unknown error connection refused",
+			"unknown error ttl expired",
+		} {
+			if strings.Contains(msg, s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // pastProxy reports whether a failed request had already got through the proxy's
 // tunnel, which makes the failure the provider's: the handshake with the
 // provider had begun (the second one, when the proxy itself speaks TLS). A
 // certificate that does not verify still counts against the proxy, which may be
-// intercepting, unless it has only expired.
+// intercepting, unless it has only expired. Ambiguous CONNECT 502/503/504 and
+// SOCKS5 unreachable/refused replies return false so another key is tried without
+// cooling the model.
 func pastProxy(err error, proxy *url.URL, req *http.Request, handshakes int32) bool {
 	var cert *tls.CertificateVerificationError
 	var invalid x509.CertificateInvalidError
@@ -1023,6 +1155,20 @@ func (rt *Router) refused(w http.ResponseWriter, c *call, lane string, provider 
 		f.status, f.code, f.drop, f.body = http.StatusTooManyRequests, "daily_allowance_used", siblings, nil
 		f.header = nil
 		if keyID != "" {
+			f.drop, f.dropKey = nil, keyID
+		}
+		return skip, f
+	case provider.dailyReqs > 0 && (code == "free_quota_exhausted" || status == http.StatusPaymentRequired || (code == "free_tier_limit" && askedWait(resp.Header) > 3600)):
+		rt.health.Abandon(model)
+		rt.quota.ExhaustReqs(provider, model, keyID)
+		note(status, "daily allowance used")
+		f.status, f.code, f.drop, f.body = http.StatusTooManyRequests, "daily_allowance_used", siblings, nil
+		f.header = nil
+		if provider.perModelDaily && keyID == "" {
+			f.drop = []string{model}
+		} else if provider.perModelDaily && keyID != "" {
+			f.drop, f.dropKey = nil, lane
+		} else if keyID != "" {
 			f.drop, f.dropKey = nil, keyID
 		}
 		return skip, f

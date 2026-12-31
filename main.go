@@ -164,9 +164,15 @@ func loadConfig() (Config, error) {
 	boolean("SHARED_LIMIT", &cfg.SharedLimit)
 	boolean("TRUST_PROXY", &cfg.TrustProxy)
 	number("INFERWAY_DAILY_TOKENS", &cfg.InferwayDailyTokens)
+	number("KITANI_DAILY_REQUESTS", &cfg.KitaniDailyReqs)
+	number("MEGANOVA_DAILY_REQUESTS", &cfg.MegaNovaDailyReqs)
+	number("ELECTRONHUB_DAILY_REQUESTS", &cfg.ElectronHubDailyReqs)
 	address := func(name string, to *string) { *to = strings.TrimRight(env(name, *to), "/") }
 	address("UNCENSOREDLABS_BASE_URL", &cfg.UncensoredLabsURL)
 	address("INFERWAY_BASE_URL", &cfg.InferwayURL)
+	address("KITANI_BASE_URL", &cfg.KitaniURL)
+	address("MEGANOVA_BASE_URL", &cfg.MegaNovaURL)
+	address("ELECTRONHUB_BASE_URL", &cfg.ElectronHubURL)
 	return cfg, errors.Join(errs...)
 }
 

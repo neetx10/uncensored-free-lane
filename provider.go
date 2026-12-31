@@ -21,11 +21,23 @@ import (
 const (
 	uncensoredLabs = "uncensoredlabs"
 	inferway       = "inferway"
+	kitani         = "kitani"
+	meganova       = "meganova"
+	electronhub    = "electronhub"
 
 	// Inferway states 1.5M "token-equivalents" a day but not how they are
 	// counted. Output is weighted by its price ratio, and a margin is kept.
 	inferwayDailyTokens = 1_400_000
 	inferwayOutputCost  = 6
+
+	// Kitani AI free tier: 200 requests/UTC day per account, 20 RPM, 32K in / 4K out.
+	kitaniDailyReqs = 200
+
+	// MegaNova Tier 1 (no card): 50 requests/UTC day per free model (resets 19:00 EST / 00:00 UTC).
+	megaNovaDailyReqs = 50
+
+	// ElectronHub gives 10 Neutrinos/day (resets 21:00 UTC). hermes-4-70b:free costs 2 per request.
+	electronHubDailyReqs = 5
 )
 
 type FreeTier struct {
@@ -38,12 +50,21 @@ type FreeTier struct {
 type Model struct {
 	ID             string    `json:"id"`
 	Provider       string    `json:"-"`
+	upstreamID     string    // sent upstream if different from ID (avoids cross-provider collisions)
 	OwnedBy        string    `json:"owned_by"`
 	Name           string    `json:"name"`
 	Status         string    `json:"status"`
 	Classification string    `json:"classification"`
 	Capabilities   []string  `json:"capabilities"`
 	Free           *FreeTier `json:"free_tier"`
+}
+
+// UpstreamID returns the model ID sent to the provider (without Provider.suffix).
+func (m Model) UpstreamID() string {
+	if m.upstreamID != "" {
+		return m.upstreamID
+	}
+	return m.ID
 }
 
 // Provider describes one service and holds its current free models.
@@ -54,8 +75,16 @@ type Provider struct {
 	keyPath        string // a free request that checks an API key
 	rejected       []int  // statuses from keyPath that mean the key is bad
 	rpm, conc      int    // limits for the whole account
-	dailyTokens    int    // 0 means no daily limit
+	dailyTokens    int    // 0 means no daily token limit
+	dailyReqs      int    // 0 means no daily request limit
+	perModelDaily  bool   // true when dailyReqs applies separately to each model
+	resetHourUTC   int    // UTC hour when daily quotas reset (0 = midnight UTC)
+	manualOnly     bool   // leave out of auto-free while other providers have keys (smaller context/output)
 	outputCost     int    // weight of an output token against the daily limit
+	limitNote      string // short human-readable quota summary for the dashboard
+	note           string // setup / privacy / verification caveat for the dashboard
+	confirmText    string // spend-safety confirmation prompt when tierHeader is empty
+	signupURL      string // official signup / console URL for obtaining API keys
 	fixed          []Model
 
 	mu   sync.RWMutex
@@ -223,12 +252,16 @@ func (c *Catalog) fresh() *http.Client {
 }
 
 func NewCatalog(cfg Config) *Catalog {
+	kitaniLimit := &FreeTier{RPM: 20, Concurrency: 2, MaxContext: 32_768, MaxOutput: 4_096}
 	return &Catalog{client: newHTTPClient(), list: []*Provider{
 		{
 			ID: uncensoredLabs, Name: "UncensoredLabs", base: cfg.UncensoredLabsURL,
 			suffix: ":free", tierHeader: "X-Ul-Tier",
 			keyPath: "/key", rejected: []int{401, 403},
 			rpm: 10, conc: 2,
+			signupURL: "https://uncensoredlabs.dev/signup",
+			limitNote: "About 10 req/min, 2 at once · :free models auto-discovered · no card",
+			note:      "Replies carry X-Ul-Tier: free; forwarding stops automatically if a reply is not marked free.",
 		},
 		{
 			// Its API does not say which models are free, so they are listed here.
@@ -239,11 +272,111 @@ func NewCatalog(cfg Config) *Catalog {
 			keyPath: "/models", rejected: []int{401},
 			rpm: 60, conc: 4,
 			dailyTokens: cfg.InferwayDailyTokens, outputCost: inferwayOutputCost,
+			signupURL:   "https://inferway.ai/sign-up",
+			limitNote:   "~1.5M token-equivalents/UTC day · 60 req/min, 4 at once · no card",
+			note:        "Create the key with spend limit \"Free quota and token packs only\" and hold no token pack.",
+			confirmText: "Inferway charges automatically after the free allowance if the account has money. Confirm that this account has never added funds, or that this key is set to \"Free quota and token packs only\" and has no token pack.",
 			fixed: []Model{{
 				ID: "qwen/qwen4-35b-a3b-uncensored", Provider: inferway, OwnedBy: "Qwen",
 				Name: "Qwen4 35B A3B Uncensored", Classification: "uncensored",
 				Capabilities: []string{"text", "streaming", "tools", "images"},
 				Free:         &FreeTier{RPM: 60, Concurrency: 4, MaxContext: 500_000, MaxOutput: 65_536},
+			}},
+		},
+		{
+			// Public /models does not mark free models and returns 200 without auth.
+			// IDs carry a kitani/ prefix so qwen/qwen4-35b-a3b-uncensored does not
+			// collide with Inferway's 500K-context model.
+			ID: kitani, Name: "Kitani AI", base: cfg.KitaniURL,
+			keyPath: "/models", rejected: []int{401, 403},
+			rpm: 20, conc: 2,
+			dailyReqs:   cfg.KitaniDailyReqs,
+			manualOnly:  true,
+			signupURL:   "https://kitani.ai/signup",
+			limitNote:   strconv.Itoa(cfg.KitaniDailyReqs) + " req/UTC day, 20 req/min · 32K in / 4K out · 20 img/day · no card",
+			note:        "Email verification only. Used by model name while UncensoredLabs or Inferway has a key (so auto-free keeps larger limits). Free traffic uses leftover capacity and sends prompts, tools and images to OpenAI Moderation before miners (even with ZDR). /v1/models does not validate keys; bad keys fail on first use.",
+			confirmText: "Kitani charges credits if you add any to the account. Confirm this account has no paid credits added (it then returns HTTP 429 at the daily free limit). Also note free-tier requests are checked by OpenAI Moderation before reaching miners.",
+			fixed: []Model{
+				{
+					ID: "kitani/qwen/qwen4-35b-a3b-abliterated", upstreamID: "qwen/qwen4-35b-a3b-abliterated",
+					Provider: kitani, OwnedBy: "Qwen", Name: "Qwen4 35B A3B Abliterated (Kitani)", Classification: "abliterated",
+					Capabilities: []string{"text", "streaming", "tools", "images"}, Free: kitaniLimit,
+				},
+				{
+					ID: "kitani/qwen/qwen4-35b-a3b-uncensored", upstreamID: "qwen/qwen4-35b-a3b-uncensored",
+					Provider: kitani, OwnedBy: "Qwen", Name: "Qwen4 35B A3B Uncensored (Kitani)", Classification: "uncensored",
+					Capabilities: []string{"text", "streaming", "tools", "images"}, Free: kitaniLimit,
+				},
+				{
+					ID: "kitani/qwen/qwen3.8-27b-uncensored", upstreamID: "qwen/qwen3.8-27b-uncensored",
+					Provider: kitani, OwnedBy: "Qwen", Name: "Qwen3.8 27B Uncensored (Kitani)", Classification: "uncensored",
+					Capabilities: []string{"text", "streaming", "tools", "images"}, Free: kitaniLimit,
+				},
+			},
+		},
+		{
+			// Tier 1 free RP models (50 req/UTC day per model, no card, is_moderated: false).
+			// Listed explicitly so generic Manta/aligned models are excluded.
+			ID: meganova, Name: "MegaNova", base: cfg.MegaNovaURL,
+			keyPath: "/models", rejected: []int{401, 403},
+			rpm: 20, conc: 2,
+			dailyReqs: cfg.MegaNovaDailyReqs, perModelDaily: true,
+			manualOnly:  true,
+			signupURL:   "https://console.meganova.ai/register",
+			limitNote:   strconv.Itoa(cfg.MegaNovaDailyReqs) + " req/UTC day per model · 20 req/min · text RP only · no card",
+			note:        "Tier 1 email signup, no card (turn off \"Allow paid usage after free Quota\" in MegaNova). Used by model name while UncensoredLabs or Inferway has a key (so auto-free keeps larger limits). Community unmoderated RP fine-tunes without tools or vision. /v1/models does not validate keys; bad keys fail on first use.",
+			confirmText: "Turn off \"Allow paid usage after free Quota\" in your MegaNova dashboard, or confirm this account has no funds added.",
+			fixed: []Model{
+				{
+					ID: "BruhzWater/Sapphira-L3.3-70b-0.1", Provider: meganova, OwnedBy: "BruhzWater",
+					Name: "Sapphira L3.3 70B 0.1", Classification: "uncensored",
+					Capabilities: []string{"text", "streaming"},
+					Free:         &FreeTier{RPM: 20, Concurrency: 2, MaxContext: 65_536, MaxOutput: 4_096},
+				},
+				{
+					ID: "Steelskull/L3.3-MS-Nevoria-70b", Provider: meganova, OwnedBy: "Steelskull",
+					Name: "L3.3 MS Nevoria 70B", Classification: "uncensored",
+					Capabilities: []string{"text", "streaming"},
+					Free:         &FreeTier{RPM: 20, Concurrency: 2, MaxContext: 65_536, MaxOutput: 4_096},
+				},
+				{
+					ID: "FallenMerick/MN-Violet-Lotus-12B", Provider: meganova, OwnedBy: "FallenMerick",
+					Name: "MN Violet Lotus 12B", Classification: "uncensored",
+					Capabilities: []string{"text", "streaming"},
+					Free:         &FreeTier{RPM: 20, Concurrency: 2, MaxContext: 65_536, MaxOutput: 4_096},
+				},
+				{
+					ID: "Sao10K/L3-70B-Euryale-v2.1", Provider: meganova, OwnedBy: "Sao10K",
+					Name: "L3 70B Euryale v2.1", Classification: "uncensored",
+					Capabilities: []string{"text", "streaming"},
+					Free:         &FreeTier{RPM: 20, Concurrency: 2, MaxContext: 8_192, MaxOutput: 4_096},
+				},
+				{
+					ID: "Sao10K/L3-8B-Stheno-v3.2", Provider: meganova, OwnedBy: "Sao10K",
+					Name: "L3 8B Stheno v3.2", Classification: "uncensored",
+					Capabilities: []string{"text", "streaming"},
+					Free:         &FreeTier{RPM: 20, Concurrency: 2, MaxContext: 8_192, MaxOutput: 4_096},
+				},
+			},
+		},
+		{
+			// 10 free Neutrinos/day reset at 21:00 UTC. hermes-4-70b:free costs 2 per request (5 req/day).
+			ID: electronhub, Name: "ElectronHub", base: cfg.ElectronHubURL,
+			suffix:  ":free",
+			keyPath: "/models", rejected: []int{401, 403},
+			rpm: 5, conc: 1,
+			dailyReqs: cfg.ElectronHubDailyReqs, resetHourUTC: 21,
+			manualOnly:  true,
+			signupURL:   "https://app.electronhub.ai",
+			limitNote:   strconv.Itoa(cfg.ElectronHubDailyReqs) + " req/day (10 Neutrinos, resets 21:00 UTC) · 5 req/min · Discord verify, no card",
+			note:        "Requires Discord verification (max 3 accounts/IP, 3-min cooldown on 429). Used by model name while UncensoredLabs or Inferway has a key (so auto-free keeps larger limits). Hermes 4 70B is lightly aligned, not abliterated. /v1/models does not validate keys; bad keys fail on first use.",
+			confirmText: "Confirm this ElectronHub account has no paid credits added (or only free Neutrino models are permitted). Note: Hermes 4 70B uses 2 of your 10 daily Neutrinos per request (5 req/day).",
+			fixed: []Model{{
+				ID: "hermes-4-70b", upstreamID: "hermes-4-70b",
+				Provider: electronhub, OwnedBy: "NousResearch",
+				Name: "Hermes 4 70B", Classification: "uncensored",
+				Capabilities: []string{"text", "streaming", "tools"},
+				Free:         &FreeTier{RPM: 5, Concurrency: 1, MaxContext: 32_000, MaxOutput: 4_096},
 			}},
 		},
 	}}
@@ -269,11 +402,17 @@ func (c *Catalog) Free() (all []Model, updated time.Time) {
 	return all, c.updated
 }
 
-// Refresh reads the public model lists, which needs no key and costs no
-// requests. It reports which free models appeared and disappeared.
-func (c *Catalog) Refresh(ctx context.Context) (added, removed []string, err error) {
+// Refresh reads the public model lists for wanted providers (all providers when
+// wanted is nil), which needs no key and costs no requests. It reports which
+// free models appeared and disappeared.
+func (c *Catalog) Refresh(ctx context.Context, wanted func(id string) bool) (added, removed []string, err error) {
 	var errs []error
+	checked := 0
 	for _, p := range c.list {
+		if wanted != nil && !wanted(p.ID) {
+			continue
+		}
+		checked++
 		free, err := p.load(ctx, c.client)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", p.Name, err)) // keep its last list
@@ -299,7 +438,7 @@ func (c *Catalog) Refresh(ctx context.Context) (added, removed []string, err err
 		p.free = free
 		p.mu.Unlock()
 	}
-	if len(errs) < len(c.list) {
+	if checked > 0 && len(errs) < checked {
 		c.mu.Lock()
 		c.updated = time.Now()
 		c.mu.Unlock()
@@ -335,7 +474,8 @@ func (p *Provider) load(ctx context.Context, client *http.Client) ([]Model, erro
 		// Offer the listed models only while the provider still publishes them.
 		var out []Model
 		for _, m := range p.fixed {
-			if slices.ContainsFunc(list.Data, func(l Model) bool { return l.ID == m.ID }) {
+			want := m.UpstreamID() + p.suffix
+			if slices.ContainsFunc(list.Data, func(l Model) bool { return l.ID == want }) {
 				out = append(out, m)
 			}
 		}

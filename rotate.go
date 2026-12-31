@@ -60,7 +60,7 @@ func (rt *Router) lanes(st *State, models []string, req *Request, skip map[strin
 		}
 		p := rt.catalog.Get(free[i].Provider)
 		for _, key := range keysFor(st, p.ID) {
-			if !skip[key] && !skip[scoped(id, key)] && rt.quota.Left(p, scoped(p.ID, key), estimate(p, req)) {
+			if !skip[key] && !skip[scoped(id, key)] && rt.quota.Left(p, id, key, estimate(p, req)) {
 				rt.ensureLane(free[i], p, key)
 				lanes = append(lanes, scoped(id, key))
 			}

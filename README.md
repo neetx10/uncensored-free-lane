@@ -2,29 +2,40 @@
 
 **freelane** (the program's name) is a small OpenAI-compatible router for free uncensored and abliterated models, built for running a few AI agents. This is an independent project, not affiliated with or endorsed by the providers.
 
-| Provider | Free models | Free limit |
-|---|---|---|
-| [UncensoredLabs](https://uncensoredlabs.dev) | found automatically | about 10 requests a minute, 2 at once |
-| [Inferway](https://inferway.ai) | `qwen/qwen4-35b-a3b-uncensored` | 1.5M "token-equivalents" a day |
+| Provider | Free uncensored / RP models | Free limit & reset | Card required | Get key |
+|---|---|---|---|---|
+| [UncensoredLabs](https://uncensoredlabs.dev) | found automatically (`:free`) | about 10 requests/min, 2 at once | No | [Sign up](https://uncensoredlabs.dev/signup) |
+| [Inferway](https://inferway.ai) | `qwen/qwen4-35b-a3b-uncensored` | ~1.5M token-equivalents/UTC day, 60 req/min | No | [Sign up](https://inferway.ai/sign-up) |
+| [Kitani AI](https://kitani.ai) | `kitani/qwen/qwen4-35b-a3b-abliterated`, `kitani/qwen/qwen4-35b-a3b-uncensored`, `kitani/qwen/qwen3.8-27b-uncensored` | 200 req/UTC day per account, 20 req/min (32K in / 4K out; 20 img/day, 2 req/min) | No (email verify) | [Sign up](https://kitani.ai/signup) |
+| [MegaNova](https://meganova.ai) | `BruhzWater/Sapphira-L3.3-70b-0.1`, `Steelskull/L3.3-MS-Nevoria-70b`, `FallenMerick/MN-Violet-Lotus-12B`, `Sao10K/L3-70B-Euryale-v2.1`, `Sao10K/L3-8B-Stheno-v3.2` | 50 req/UTC day **per model**, 20 req/min (resets 00:00 UTC / 19:00 EST; text RP only) | No (Tier 1) | [Register](https://console.meganova.ai/register) |
+| [ElectronHub](https://electronhub.ai) | `hermes-4-70b:free` | 5 req/day (10 Neutrinos/day at coeff 2, resets **21:00 UTC**), 5 req/min | No (Discord verify) | [Console](https://app.electronhub.ai) |
 
-Add one provider or both. When UncensoredLabs is at its limit, `auto-free` uses Inferway.
+Add any combination of providers. When one hits its limit or daily allowance, `auto-free` moves to the next.
 
-## One key per provider, or all in turn
+> **Notes:** Kitani AI and Inferway both expose `qwen/qwen4-35b-a3b-uncensored`; Kitani's IDs carry a `kitani/` prefix so both coexist with independent context limits and quotas. Kitani AI, MegaNova, and ElectronHub are left out of `auto-free` (still usable by model name) while UncensoredLabs or Inferway has a key, so they do not shrink `auto-free`'s advertised context/output limits. Model lists are fetched only for providers with a key configured (and fetched immediately when a provider gets its first key). ElectronHub's Hermes 4 70B is lightly aligned rather than abliterated, and MegaNova's Tier 1 list holds community unmoderated RP fine-tunes (no tools or vision).
 
-By default each provider uses **one active key**. The others are spares, and switching keeps the same limits.
+## Provider key groups & rotation
 
-You can turn on **rotation** for a provider under *Provider keys*. Requests then take its keys one after another, each with its own limits and daily count. Each key can also have its own optional outbound proxy (`http://`, `https://`, `socks5://` or `socks5h://`, with optional `user:pass@`), stored encrypted and never read back in full; a failed per-key proxy never falls back to a direct connection and is logged on the request as `proxy_failed` with the masked proxy address and redacted reason. Requests then use other keys or providers first for a minute. **Overview** lists those keys, and an operator can retry their proxies at once; saving a proxy again does the same. A new key is only saved with a proxy if it can be checked through it. A key that is told it has sent too much on a model stops using that model, for as long as the provider asks and at least 90 seconds (then 3 and 10 minutes if it keeps happening). If a second model is refused on the same key, the whole key rests, unless the provider's message names the model, which makes the limit that model's own. The log keeps the provider's wait and message, **Overview** lists resting keys, and an operator can try them again at once. When every free model is resting, requests get `keys_resting` with a `Retry-After`. Being told it has too many *at once* is different: the key is not rested, it just waits for one of its requests to finish, and the lower limit is remembered for a minute. A provider can hold up to 20 keys.
+In the dashboard under **Provider keys**, keys are grouped by provider (each with its own card, slug handle such as `#kitani` or `#meganova`, key count, quota/caveat summary, `+ Add key` shortcut, and per-group **Rotate** toggle).
 
-**Read this first.** Both providers forbid using several free accounts to get past their limits ([UncensoredLabs](https://uncensoredlabs.dev/terms), [Inferway](https://inferway.ai/aup)). Doing so can get all of those accounts banned. Rotation is off unless you turn it on, and you are responsible for how you use it. Free allowances are for your own use; do not share or resell them.
+By default each provider group uses **one active key**. The others are spares, and switching keeps the same limits.
 
-## Spending
+You can turn on **rotation** for a provider group. Requests then take its keys one after another, each with its own limits and daily count. Each key can also have its own optional outbound proxy (`http://`, `https://`, `socks5://` or `socks5h://`, with optional `user:pass@`), stored encrypted and never read back in full; a failed per-key proxy never falls back to a direct connection and is logged on the request as `proxy_failed` with the masked proxy address and redacted reason. Requests then use other keys or providers first for a minute. **Overview** lists those keys, and an operator can retry their proxies at once; saving a proxy again does the same. A new key is only saved with a proxy if it can be checked through it. A key that is told it has sent too much on a model stops using that model, for as long as the provider asks and at least 90 seconds (then 3 and 10 minutes if it keeps happening). If a second model is refused on the same key, the whole key rests, unless the provider's message names the model, which makes the limit that model's own. The log keeps the provider's wait and message, **Overview** lists resting keys, and an operator can try them again at once. When every free model is resting, requests get `keys_resting` with a `Retry-After`. Being told it has too many *at once* is different: the key is not rested, it just waits for one of its requests to finish, and the lower limit is remembered for a minute. A provider can hold up to 20 keys.
+
+**Read this first.** Providers forbid using several free accounts to get past their limits (e.g. [UncensoredLabs](https://uncensoredlabs.dev/terms), [Inferway](https://inferway.ai/aup), MegaNova's terms; ElectronHub caps free accounts at 3 per IP). Doing so can get all of those accounts banned. Rotation is off unless you turn it on, and you are responsible for how you use it. Free allowances are for your own use; do not share or resell them.
+
+## Spending & privacy
 
 - **UncensoredLabs:** only `:free` models are requested, and the provider is stopped if a reply is not marked free.
-- **Inferway: check this yourself.** Its replies do not say whether they were free, and an account with money is charged once the free amount is used. Use an account that has never added funds, or create the key with the spend limit **"Free quota and token packs only"** and hold no token pack. freelane also stops at its own daily count, which is an estimate.
+- **Inferway:** check this yourself. Its replies do not say whether they were free, and an account with money is charged once the free amount is used. Use an account that has never added funds, or create the key with the spend limit **"Free quota and token packs only"** and hold no token pack. freelane also stops at its own daily estimate.
+- **Kitani AI:** do not add paid credits to a free-tier account (without credits, it returns HTTP `429 free_tier_limit` at the daily cap). **Privacy caveat:** Kitani sends free-tier conversation text, images, and tool definitions to **OpenAI Moderation** before routing to miners, even when zero data retention is enabled. Free traffic uses leftover capacity after paid traffic.
+- **MegaNova:** turn off **"Allow paid usage after free Quota"** in MegaNova's dashboard, or use an account with no funds.
+- **ElectronHub:** `:free` models spend daily Neutrinos rather than paid credits; avoid funding the account if you want strict free-only enforcement.
+- **Key checks:** Kitani AI, MegaNova, and ElectronHub return HTTP `200` on `/v1/models` even without valid auth, so saving a key verifies proxy reachability only; an invalid key surfaces on its first request.
 
 ## What it does
 
-- Checks the providers' model lists every 5 minutes. UncensoredLabs says which models are free; Inferway does not, so its one is named in the code.
+- Checks the providers' model lists every 5 minutes. UncensoredLabs says which models are free; the others use curated uncensored/abliterated/RP lists verified against each provider's published `/models` catalog.
 - `auto-free` uses any free model; you can also ask for one by ID.
 - Tries another model when one fails, and rests a failing model (30 s, 1, 2, then 5 minutes). A request too long for one model moves to one with a larger context. If the larger ones are only busy, the reply is `larger_model_busy` (try again), not `context_length_exceeded`.
 - Logs input, output and cached tokens for each request, as far as the provider reports them.
@@ -103,7 +114,10 @@ Reset a forgotten password with `docker compose run --rm freelane user NAME ROLE
 | `HOURLY_LIMIT` | `300` | Default requests per agent per hour |
 | `SHARED_LIMIT` | `true` | All UncensoredLabs models share 10 a minute and 2 at once. It does not say whether limits are per account or per model |
 | `INFERWAY_DAILY_TOKENS` | `1400000` | Daily count, with output weighted 6 times |
-| `UNCENSOREDLABS_BASE_URL`, `INFERWAY_BASE_URL` | the public APIs | For testing |
+| `KITANI_DAILY_REQUESTS` | `200` | Daily free requests per Kitani AI account/key (resets 00:00 UTC) |
+| `MEGANOVA_DAILY_REQUESTS` | `50` | Daily free requests per MegaNova model per key (resets 00:00 UTC) |
+| `ELECTRONHUB_DAILY_REQUESTS` | `5` | Daily free requests for `hermes-4-70b:free` (resets 21:00 UTC) |
+| `UNCENSOREDLABS_BASE_URL`, `INFERWAY_BASE_URL`, `KITANI_BASE_URL`, `MEGANOVA_BASE_URL`, `ELECTRONHUB_BASE_URL` | the public APIs | For testing |
 | `TRUST_PROXY` | `false` | Behind Cloudflare: read the client address from it, and redirect its plain-HTTP visitors to HTTPS |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | unset | Standard outbound proxy settings for model-list refreshes and keys without their own proxy |
 
@@ -113,7 +127,7 @@ Reset a forgotten password with `docker compose run --rm freelane user NAME ROLE
 - Logs are kept 7 days or 20 MB; daily usage totals for a year.
 - A reply that has started streaming cannot move to another model.
 - Run one copy only: rate limits are tracked in memory.
-- Both free tiers can change or end at any time.
+- Free tiers can change or end at any time.
 
 ## Safety
 

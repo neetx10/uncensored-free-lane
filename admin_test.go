@@ -54,6 +54,7 @@ func TestRoles(t *testing.T) {
 		min                Role
 	}{
 		{"GET", "/overview", "", Viewer},
+		{"GET", "/providers", "", Viewer},
 		{"GET", "/logs", "", Viewer},
 		{"GET", "/usage", "", Viewer},
 		{"POST", "/agents/nobody/pause", "", Operator},

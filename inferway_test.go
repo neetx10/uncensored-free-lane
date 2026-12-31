@@ -19,6 +19,9 @@ func both(f *fixture) *fixture {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	if err := f.rt.Refresh(context.Background()); err != nil {
+		f.t.Fatal(err)
+	}
 	return f
 }
 
