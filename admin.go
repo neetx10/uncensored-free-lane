@@ -464,7 +464,10 @@ func (rt *Router) providers(c *adminContext) (any, error) {
 				count++
 			}
 		}
+		watch, watchProblem := rt.balanceStatus(c.st, p)
 		out = append(out, map[string]any{
+			"balance_watch":      watch,
+			"balance_problem":    watchProblem,
 			"id":                 p.ID,
 			"name":               p.Name,
 			"handle":             "#" + p.ID,
@@ -873,6 +876,9 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 		})
 		if err == nil {
 			rt.refreshIfEmpty(c.r.Context(), p.ID)
+			if p.balancePath != "" {
+				rt.checkBalances(c.r.Context()) // the balance to compare with, before first use
+			}
 		}
 		return nil, err
 	})

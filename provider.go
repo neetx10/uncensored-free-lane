@@ -77,6 +77,7 @@ type Provider struct {
 	suffix         string          // added to a model ID to force the free tier
 	tierHeader     string          // if set, a reply must carry this header with "free"
 	keyPath        string          // a free request that checks an API key
+	balancePath    string          // if set, a request for the account balance, which must never fall
 	rejected       []int           // statuses from keyPath that mean the key is bad
 	rpm, conc      int             // limits for the whole account
 	dailyTokens    int             // 0 means no daily token limit
@@ -315,9 +316,10 @@ func NewCatalog(cfg Config) *Catalog {
 			dailyReqs: cfg.InfronDailyReqs, sharedDaily: true,
 			manualOnly:  true,
 			allowFields: infronAllowedFields,
+			balancePath: "/balance",
 			signupURL:   "https://infron.ai/sign-up",
 			limitNote:   strconv.Itoa(cfg.InfronDailyReqs) + " req/UTC day per team · 262K–1M ctx · ZDR · $5 unused balance required",
-			note:        "Requires keeping a $5 minimum team balance (eligibility check only; :free calls cost $0/M and do not spend it). Used by model name while UncensoredLabs or Inferway has a key (skipped by auto-free). Keys of one team share the 1,000/day limit (counted per provider). Always requests :free variants and strips non-function tools and extra paid fields. /v1/models rejects invalid keys (401).",
+			note:        "Requires keeping a $5 minimum team balance (eligibility check only; :free calls cost $0/M and do not spend it). Used by model name while UncensoredLabs or Inferway has a key (skipped by auto-free). Keys of one team share the 1,000/day limit (counted per provider). Always requests :free variants and strips non-function tools and extra paid fields. freelane stops Infron if a reply reports a charge or the account balance falls; also turn off Auto Top Up in Infron's billing page. /v1/models rejects invalid keys (401).",
 			confirmText: "Infron requires keeping a $5 minimum balance to unlock :free models (not spent by :free requests). Confirm you understand this eligibility rule and that paid un-suffixed models are not used.",
 			fixed: []Model{
 				{

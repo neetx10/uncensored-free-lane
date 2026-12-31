@@ -63,14 +63,15 @@ type ProviderKey struct {
 // State is everything that changes rarely. It is replaced, never modified, once
 // published, so readers need no lock.
 type State struct {
-	Users        map[string]User   `json:"users"`
-	Agents       map[string]Agent  `json:"agents"`
-	ProviderKeys []ProviderKey     `json:"provider_keys"`
-	Active       map[string]string `json:"active_keys"` // provider -> key ID
-	Rotate       map[string]bool   `json:"rotate_keys"` // provider -> use all its keys in turn
-	Disabled     map[string]bool   `json:"disabled_models"`
-	Order        []string          `json:"model_order"`
-	SpendStop    map[string]string `json:"spend_stop"` // provider -> reason
+	Users        map[string]User    `json:"users"`
+	Agents       map[string]Agent   `json:"agents"`
+	ProviderKeys []ProviderKey      `json:"provider_keys"`
+	Active       map[string]string  `json:"active_keys"` // provider -> key ID
+	Rotate       map[string]bool    `json:"rotate_keys"` // provider -> use all its keys in turn
+	Disabled     map[string]bool    `json:"disabled_models"`
+	Order        []string           `json:"model_order"`
+	SpendStop    map[string]string  `json:"spend_stop"` // provider -> reason
+	Balances     map[string]float64 `json:"balances"`   // key ID -> account balance last seen
 }
 
 type Store struct {
@@ -116,6 +117,9 @@ func readState(path string) (*State, error) {
 	}
 	if st.SpendStop == nil {
 		st.SpendStop = map[string]string{}
+	}
+	if st.Balances == nil {
+		st.Balances = map[string]float64{}
 	}
 	if st.Disabled == nil {
 		st.Disabled = map[string]bool{}

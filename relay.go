@@ -45,6 +45,24 @@ func parseUsage(b []byte, t *tokens) {
 	}
 }
 
+// costOf reads what a reply says it was charged, which is at the top or in
+// "usage".
+func costOf(b []byte) float64 {
+	if !bytes.Contains(b, []byte(`"cost"`)) {
+		return 0
+	}
+	var r struct {
+		Cost  json.Number `json:"cost"`
+		Usage struct {
+			Cost json.Number `json:"cost"`
+		} `json:"usage"`
+	}
+	_ = json.Unmarshal(b, &r) // a field of another shape leaves the rest readable
+	top, _ := r.Cost.Float64()
+	inUsage, _ := r.Usage.Cost.Float64()
+	return max(top, inUsage)
+}
+
 // eventError reports the error code if an SSE data line says the request failed.
 func eventError(line []byte) string {
 	if !bytes.Contains(line, []byte(`"error"`)) && !bytes.Contains(line, []byte(`response.failed`)) {
@@ -129,6 +147,7 @@ type sniffer struct {
 	line    []byte
 	skip    bool // the current line is too long to examine
 	tokens  tokens
+	cost    float64
 	failure string
 }
 
@@ -149,6 +168,7 @@ func (s *sniffer) Write(p []byte) {
 		if complete {
 			if !s.skip && bytes.HasPrefix(s.line, []byte("data:")) {
 				parseUsage(s.line, &s.tokens)
+				s.cost = max(s.cost, costOf(s.line[len("data:"):]))
 				if code := eventError(s.line); code != "" {
 					s.failure = code
 				}

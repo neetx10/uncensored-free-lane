@@ -495,6 +495,8 @@ const views = {
         p.spend_stop && el("p", { class: "error" }, p.name + " is stopped: " + p.spend_stop),
         el("p", { class: "muted group-meta" }, p.limit_note),
         p.note && el("small", { class: "group-note" }, p.note),
+        p.balance_watch && el("small", { class: "group-note" }, p.balance_watch),
+        p.balance_problem && el("p", { class: "error" }, p.balance_problem),
         mine.length
           ? table(["Label", "Ends in", "Proxy", "Added", "Status", ""], mine.map(k => [
               k.label,

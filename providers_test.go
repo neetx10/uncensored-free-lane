@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -499,4 +500,80 @@ func TestInfronSharedTeamQuotaWithRotation(t *testing.T) {
 		}
 	}
 	want(t, "infron in overview", found, true)
+}
+
+func TestInfronStopsOnAReportedCharge(t *testing.T) {
+	for _, c := range []struct {
+		name, reply string
+		stream      bool
+		stops       bool
+	}{
+		{"free", `{"choices":[],"cost":0,"usage":{"prompt_tokens":1,"completion_tokens":1}}`, false, false},
+		{"no cost given", `{"choices":[]}`, false, false},
+		{"top level", `{"choices":[],"cost":0.000235,"cost_details":{}}`, false, true},
+		{"in usage", `{"choices":[],"usage":{"cost":0.5}}`, false, true},
+		{"streamed", `{"choices":[],"usage":{"prompt_tokens":1},"cost":0.01}`, true, true},
+	} {
+		f := setup(t, func(w http.ResponseWriter, _ *http.Request, _ string, _ int) {
+			if c.stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, "data: {\"choices\":[{}]}\n\ndata: "+c.reply+"\n\ndata: [DONE]\n\n")
+				return
+			}
+			io.WriteString(w, c.reply)
+		})
+		addProviderKey(f, infron, "ik1", infronKey)
+
+		extra := ""
+		if c.stream {
+			extra = `,"stream":true`
+		}
+		resp, _ := f.chat(ifGlm, extra)
+		want(t, c.name+": the paid-for reply still arrives", resp.StatusCode, 200)
+		f.mu.Lock()
+		usage, _ := f.last["usage"].(map[string]any)
+		f.mu.Unlock()
+		want(t, c.name+": asked for the cost", usage["include"], true)
+		st, _ := f.rt.store.View()
+		want(t, c.name+": stopped", st.SpendStop[infron] != "", c.stops)
+
+		f.sent()
+		f.chat(ifGlm, extra)
+		want(t, c.name+": nothing more is sent", f.sent() == "", c.stops)
+	}
+}
+
+func TestInfronBalanceWatch(t *testing.T) {
+	f := setup(t, always)
+	addProviderKey(f, infron, "ik1", infronKey)
+	p := f.rt.catalog.Get(infron)
+	check := func(balance string) (stop, watch, problem string) {
+		f.mu.Lock()
+		f.balance = balance
+		f.mu.Unlock()
+		f.rt.checkBalances(context.Background())
+		st, _ := f.rt.store.View()
+		watch, problem = f.rt.balanceStatus(st, p)
+		return st.SpendStop[infron], watch, problem
+	}
+
+	stop, watch, _ := check(`{"credit_balance":5}`)
+	want(t, "first reading", stop, "")
+	want(t, "shown "+watch, strings.Contains(watch, "ik1: $5"), true)
+	stop, _, _ = check(`{"credit_balance":7.5}`)
+	want(t, "a top-up", stop, "")
+	stop, _, problem := check(`{"data":{}}`)
+	want(t, "an unreadable reply", stop, "")
+	want(t, "is shown "+problem, strings.Contains(problem, "cannot be read"), true)
+	stop, _, _ = check(`{"credit_balance":"7.499765"}`)
+	want(t, "a fall "+stop, strings.Contains(stop, "fell from $7.5 to $7.499765"), true)
+	f.chat(ifGlm)
+	want(t, "nothing is sent after a fall", f.sent(), "")
+
+	// Starting it again keeps it going until the balance falls once more.
+	if err := f.rt.store.Update(func(st *State) error { delete(st.SpendStop, infron); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	stop, _, _ = check(`{"credit_balance":7.499765}`)
+	want(t, "same balance after a restart", stop, "")
 }

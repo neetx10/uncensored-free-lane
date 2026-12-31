@@ -124,6 +124,9 @@ func (r *Request) BodyFor(model string, maxOutput int, allow map[string]bool) (i
 		}
 		head = append(head, `,"`+r.outputField+`":`+strconv.Itoa(n)...)
 	}
+	if allow != nil && r.Path == chatPath {
+		head = append(head, `,"usage":{"include":true}`...) // so the reply says what it cost
+	}
 	parts := []io.Reader{bytes.NewReader(head)}
 	length := len(head) + 1
 	keptTools := false

@@ -278,6 +278,7 @@ func serve() error {
 		return 5 * time.Minute
 	}
 	next := refresh()
+	go rt.watchBalances(ctx)
 	free, _ := rt.catalog.Free()
 	slog.Info("free models loaded", "count", len(free))
 

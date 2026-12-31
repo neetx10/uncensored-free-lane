@@ -98,6 +98,7 @@ type Router struct {
 	held       atomic.Int64 // bytes of request bodies in memory
 	refreshing atomic.Bool  // deduplicates 404-triggered model refreshes
 	proxyDown  sync.Map     // keyProxy → time.Time until which it rests
+	balances   sync.Map     // key ID → balanceRead
 }
 
 // models returns the free models an agent may use, in the admin's order.
@@ -952,15 +953,19 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 		cancel()
 		rt.health.Abandon(model)
 		reason := "a reply from " + model + " was not marked free. Check the provider account's activity."
-		if err := rt.store.Update(func(st *State) error { st.SpendStop[provider.ID] = reason; return nil }); err != nil {
-			slog.Error("cannot save spend stop", "err", err)
-		}
-		rt.audit.Write(Audit{time.Now(), "system", "spend guard stopped forwarding", model})
-		slog.Error("SPEND GUARD: " + reason)
+		rt.spendStop(provider, reason, model)
 		note(resp.StatusCode, "not marked free")
 		c.rec.Status, c.rec.Outcome = http.StatusServiceUnavailable, "spend_guard"
 		writeError(w, http.StatusServiceUnavailable, "spend_guard", "Forwarding to "+provider.Name+" is stopped: "+reason)
 		return answered, nil
+	}
+
+	// A funded account says what each reply cost. Anything above nothing stops
+	// the provider; this reply is already paid for, so the caller still gets it.
+	charged := func(cost float64) {
+		if provider.allowFields != nil && cost > 0 {
+			rt.spendStop(provider, "a reply from "+model+" reported a charge of "+dollars(cost)+". Check the provider account's activity.", model)
+		}
 	}
 
 	succeed := func() {
@@ -988,6 +993,7 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 			return fail(http.StatusBadGateway, code, 0, nil)
 		}
 		timer.Stop()
+		charged(costOf(reply))
 		var t tokens
 		parseUsage(reply, &t)
 		if t.in+t.out > 0 {
@@ -1019,6 +1025,7 @@ func (rt *Router) attempt(w http.ResponseWriter, r *http.Request, c *call, lane 
 	var idled atomic.Bool
 	broken := copyStream(w, br, first, &s, func() { idled.Store(true); cancel() })
 	broken = broken && (r.Context().Err() == nil || idled.Load())
+	charged(s.cost)
 	c.rec.TokensIn, c.rec.TokensOut, c.rec.TokensCached = s.tokens.in, s.tokens.out, s.tokens.cached
 	if s.tokens.in+s.tokens.out > 0 {
 		spent = s.tokens.in + s.tokens.out*provider.outputCost

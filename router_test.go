@@ -38,6 +38,8 @@ type fixture struct {
 	seen []string
 	keys []string // which key each provider request carried
 	last map[string]any
+
+	balance string // Infron's reply to a balance request, if not $5
 }
 
 func (f *fixture) sent() string {
@@ -99,6 +101,15 @@ func setup(t *testing.T, answer reply, change ...func(*Config)) *fixture {
 				return
 			}
 			io.WriteString(w, `{"data":[{"id":"z-ai/glm-5.3-flash-abliterated:free"},{"id":"z-ai/glm-5.3-flash-abliterated"},{"id":"qwen/qwen4-35b-a3b-uncensored:free"},{"id":"qwen/qwen4-35b-a3b-cyber:free"}]}`)
+			return
+		case "/ifr/v1/balance":
+			if r.Header.Get("Authorization") != "Bearer "+infronKey {
+				w.WriteHeader(401)
+				return
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			io.WriteString(w, cmpOr(f.balance, `{"account_name":"someone","credit_balance":5}`))
 			return
 		case "/kit/v1/models":
 			io.WriteString(w, `{"data":[{"id":"qwen/qwen4-35b-a3b"},{"id":"qwen/qwen4-35b-a3b-abliterated"},{"id":"qwen/qwen4-35b-a3b-uncensored"},{"id":"qwen/qwen3.8-27b-uncensored"}]}`)
