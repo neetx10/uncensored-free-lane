@@ -461,25 +461,43 @@ func (p *Provider) load(ctx context.Context, client *http.Client) ([]Model, erro
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("model list returned %s", resp.Status)
 	}
-	var list struct {
-		Data []Model `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&list); err != nil {
-		return nil, err
-	}
-	if len(list.Data) == 0 {
-		return nil, errors.New("model list was empty")
-	}
+	body := json.NewDecoder(io.LimitReader(resp.Body, 4<<20))
+	empty := errors.New("model list was empty")
 	if p.fixed != nil {
+		// Only the IDs matter for a built-in list, and each provider describes
+		// the rest of a model in its own way.
+		var list struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if err := body.Decode(&list); err != nil {
+			return nil, err
+		}
+		if len(list.Data) == 0 {
+			return nil, empty
+		}
+		published := map[string]bool{}
+		for _, m := range list.Data {
+			published[m.ID] = true
+		}
 		// Offer the listed models only while the provider still publishes them.
 		var out []Model
 		for _, m := range p.fixed {
-			want := m.UpstreamID() + p.suffix
-			if slices.ContainsFunc(list.Data, func(l Model) bool { return l.ID == want }) {
+			if published[m.UpstreamID()+p.suffix] {
 				out = append(out, m)
 			}
 		}
 		return out, nil
+	}
+	var list struct {
+		Data []Model `json:"data"`
+	}
+	if err := body.Decode(&list); err != nil {
+		return nil, err
+	}
+	if len(list.Data) == 0 {
+		return nil, empty
 	}
 	out := slices.DeleteFunc(list.Data, func(m Model) bool {
 		return m.Free == nil || (m.Status != "" && m.Status != "available") || !nameOK(m.ID) ||

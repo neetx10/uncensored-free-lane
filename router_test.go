@@ -92,7 +92,10 @@ func setup(t *testing.T, answer reply, change ...func(*Config)) *fixture {
 			io.WriteString(w, `{"data":[{"id":"qwen/qwen4-35b-a3b"},{"id":"qwen/qwen4-35b-a3b-abliterated"},{"id":"qwen/qwen4-35b-a3b-uncensored"},{"id":"qwen/qwen3.8-27b-uncensored"}]}`)
 			return
 		case "/mn/v1/models":
-			io.WriteString(w, `{"data":[{"id":"meganova-ai/manta-mini-1.0"},{"id":"`+mnSapphira+`"},{"id":"`+mnNevoria+`"},{"id":"FallenMerick/MN-Violet-Lotus-12B"},{"id":"Sao10K/L3-70B-Euryale-v2.1"},{"id":"Sao10K/L3-8B-Stheno-v3.2"}]}`)
+			// MegaNova gives capabilities as flags, not as a list of names.
+			const flags = `","capabilities":{"vision":false,"function_calling":false}}`
+			io.WriteString(w, `{"data":[{"id":"meganova-ai/manta-mini-1.0`+flags+`,{"id":"`+mnSapphira+flags+`,{"id":"`+mnNevoria+flags+
+				`,{"id":"FallenMerick/MN-Violet-Lotus-12B`+flags+`,{"id":"Sao10K/L3-70B-Euryale-v2.1`+flags+`,{"id":"Sao10K/L3-8B-Stheno-v3.2`+flags+`]}`)
 			return
 		case "/eh/v1/models":
 			io.WriteString(w, `{"data":[{"id":"hermes-4-70b:free"},{"id":"gpt-6-luna:free"}]}`)
