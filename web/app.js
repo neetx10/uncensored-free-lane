@@ -95,15 +95,16 @@ function table(heads, rows, cls) {
     el("tbody", null, rows.map(r => el("tr", null, r.map((c, i) => el("td", { "data-label": heads[i] }, c)))))));
 }
 
-function form(fields, label, submit) {
+function form(fields, label, submit, onError = fail) {
   const inputs = fields.map(f => f.options
     ? el("select", { name: f.name, "aria-label": f.name }, f.options.map(o => el("option", { value: o }, o)))
-    : el("input", { name: f.name, type: f.type || "text", placeholder: f.hint, "aria-label": f.hint, autocomplete: f.type === "password" ? "new-password" : "off" }));
+    : el("input", { name: f.name, type: f.type || "text", placeholder: f.hint, "aria-label": f.hint, autocomplete: f.type === "password" ? "new-password" : "off",
+      autocapitalize: f.exact && "off", autocorrect: f.exact && "off", spellcheck: f.exact && "false" }));
   return el("form", { class: "row", onsubmit: async ev => {
     ev.preventDefault();
     const target = ev.target, data = Object.fromEntries(new FormData(target));
     try { await submit(data); target.reset(); document.activeElement.blur(); await render(); }
-    catch (e) { fail(e); }
+    catch (e) { onError(e, target); }
   } }, inputs, el("button", { class: "primary" }, label));
 }
 
@@ -343,38 +344,43 @@ const views = {
 
   async "Provider keys"() {
     const keys = await api("GET", "/keys");
-    const status = el("p", { class: "muted", role: "status", hidden: true });
-    const runTest = async payload => {
-      status.hidden = false;
-      status.className = "muted";
-      status.textContent = "Testing proxy...";
+    // Test results and errors appear beside what was pressed, not at the top of
+    // the page: below a form, or in a key's row.
+    const status = el("p", { role: "status" });
+    const report = (from, kind, text) => {
+      status.className = kind + " outcome";
+      status.textContent = text;
+      const block = from.closest("form");
+      if (block) block.after(status); else from.parentElement.append(status);
+      status.scrollIntoView({ block: "nearest" });
+    };
+    const failed = (e, from) => report(from, "error", e.message);
+    const runTest = async (payload, from) => {
       $("error").textContent = "";
+      report(from, "muted", "Testing proxy...");
       try {
         const res = await api("POST", "/keys/proxy/test", payload);
-        status.className = "notice new-key";
-        status.textContent = "Proxy OK (" + res.status + ") in " + res.ms + " ms via " + res.proxy + ".";
-      } catch (e) {
-        status.className = "error";
-        status.textContent = e.message;
-      }
+        report(from, "notice new-key", "Proxy OK (" + res.status + ") in " + res.ms + " ms via " + res.proxy + ".");
+      } catch (e) { failed(e, from); }
     };
     const addForm = form([{ name: "provider", options: ["uncensoredlabs", "inferway"] }, { name: "label", hint: "Label" },
-      { name: "key", type: "password", hint: "API key" }, { name: "proxy_url", type: "password", hint: "Proxy URL (optional)" }],
+      { name: "key", type: "password", hint: "API key" }, { name: "proxy_url", exact: true, hint: "Proxy URL (optional)" }],
       "Add key", async d => {
         const free_only = d.provider === "inferway" && confirm(
           "Inferway charges automatically after the free allowance if the account has money. Confirm that this account has never added funds, or that this key is set to \"Free quota and token packs only\" and has no token pack.");
         await api("POST", "/keys", { ...d, free_only });
-      });
-    addForm.insertBefore(button("Test proxy", () => runTest({
+      }, failed);
+    addForm.insertBefore(button("Test proxy", ev => runTest({
       provider: addForm.elements.provider.value,
       proxy_url: addForm.elements.proxy_url.value,
-    })), addForm.lastElementChild);
+    }, ev.currentTarget)), addForm.lastElementChild);
     const editing = keys.find(k => k.id === proxyEdit);
-    const editInput = editing && el("input", { name: "proxy_url", type: "password",
+    // Shown as typed, so that a mistake can be seen and corrected.
+    const editInput = editing && el("input", { name: "proxy_url", type: "text",
       placeholder: "http://, https://, socks5:// or socks5h://host:port",
-      "aria-label": "Proxy URL for " + editing.label, autocomplete: "new-password" });
+      "aria-label": "Proxy URL for " + editing.label, autocomplete: "off",
+      autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
     return [
-      status,
       panel("Add a key",
         el("p", { class: "muted" }, "Keys and proxy URLs are stored encrypted and cannot be read back. Each provider uses its active key, unless you turn on rotation below."),
         addForm,
@@ -394,21 +400,22 @@ const views = {
         k.rotating ? pill("good", "in turn") : k.active ? pill("good", "active") : pill("idle", "stored"),
         [ !k.active && !k.rotating && act("Use this", "POST", "/keys/" + k.id + "/activate"),
           button(proxyEdit === k.id ? "Close" : "Proxy", () => { proxyEdit = proxyEdit === k.id ? "" : k.id; render(); }),
-          k.proxy && button("Test proxy", () => runTest({ id: k.id })),
+          k.proxy && button("Test proxy", ev => runTest({ id: k.id }, ev.currentTarget)),
           act("Remove", "DELETE", "/keys/" + k.id, null, "Remove the key " + k.label + "?") ],
       ])),
       editing && el("form", { class: "row", onsubmit: async ev => {
         ev.preventDefault();
+        const target = ev.target;
         try {
           await api("POST", "/keys/" + editing.id + "/proxy", { proxy_url: editInput.value });
           proxyEdit = "";
           await render();
-        } catch (e) { fail(e); }
+        } catch (e) { failed(e, target); }
       } },
         el("small", null, "Proxy for " + editing.label + (editing.proxy ? " (" + editing.proxy + ")" : " (direct)")),
         editInput,
         el("button", { class: "primary" }, "Save"),
-        button("Test", () => runTest({ id: editing.id, proxy_url: editInput.value })),
+        button("Test", ev => runTest({ id: editing.id, proxy_url: editInput.value }, ev.currentTarget)),
         editing.proxy && button("Clear proxy", async () => {
           if (!confirm("Remove the proxy from " + editing.label + "?")) return;
           try { await api("POST", "/keys/" + editing.id + "/proxy", { proxy_url: "" }); proxyEdit = ""; await render(); }
