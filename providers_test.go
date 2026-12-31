@@ -226,7 +226,7 @@ func TestNewProvidersRequireFreeOnlyConfirmationAndProvidersEndpoint(t *testing.
 	want(t, "electronhub reset hour", list[byID[electronhub]].ResetHourUTC, 21)
 }
 
-func TestSmallModelsDoNotShrinkAutoFree(t *testing.T) {
+func TestAutoFreeUsesEveryProvider(t *testing.T) {
 	f := setup(t, func(w http.ResponseWriter, _ *http.Request, m string, _ int) {
 		if m == iwModel {
 			fail(w, 500, "down", "")
@@ -265,23 +265,27 @@ func TestSmallModelsDoNotShrinkAutoFree(t *testing.T) {
 	addProviderKey(f, meganova, "mk1", meganovaKey)
 	addProviderKey(f, electronhub, "ek1", electronhubKey)
 
-	// Manual-only providers must not shrink auto-free's advertised limits.
+	// Every keyed provider is in auto-free, but small ones do not shrink what it
+	// advertises. Infron's limits count: its smallest model takes 262K.
 	ctxLen, outLen = autoInfo()
-	want(t, "auto-free context stays 500K", ctxLen, 500_000)
-	want(t, "auto-free output stays 65K", outLen, 65_536)
+	want(t, "auto-free context", ctxLen, 262_144)
+	want(t, "auto-free output", outLen, 65_536)
 
-	// auto-free does not fall back to manual-only providers (including Infron) while inferway is keyed.
+	// With Inferway failing, auto-free moves on to the next in the admin's order.
+	f.rt.store.Update(func(st *State) error {
+		st.Order = []string{iwModel, ktAbliterated, ifGlm}
+		return nil
+	})
 	resp, _ := f.chat("auto-free")
-	want(t, "auto-free only tried inferway", f.sent(), iwModel)
-	want(t, "auto-free fails instead of falling back to manual-only", resp.StatusCode, http.StatusServiceUnavailable)
+	want(t, "auto-free moved on to kitani", resp.StatusCode, 200)
+	want(t, "in the saved order", f.sent(), iwModel+",qwen/qwen4-35b-a3b-abliterated")
 
-	// All manual-only provider models remain directly usable by name.
-	for _, id := range []string{ifGlm + ":free", ktAbliterated, mnSapphira, "hermes-4-70b:free"} {
-		resp, _ := f.chat(id)
-		want(t, "direct call ok: "+id, resp.StatusCode, 200)
-	}
+	// Too long for Kitani's 32K: it is skipped, and Infron takes it.
+	resp, _ = f.do("POST", "/v1/chat/completions", `{"model":"auto-free","messages":[{"role":"user","content":"`+strings.Repeat("x", 200_000)+`"}]}`)
+	want(t, "long conversation", resp.StatusCode, 200)
+	want(t, "skipped the small model", strings.HasSuffix(f.sent(), "z-ai/glm-5.3-flash-abliterated:free"), true)
 
-	// When only manual-only providers have keys, auto-free still serves them.
+	// With only small providers, their limits are what auto-free has.
 	f.rt.store.Update(func(st *State) error {
 		delete(st.Active, inferway)
 		delete(st.Active, infron)
@@ -289,8 +293,9 @@ func TestSmallModelsDoNotShrinkAutoFree(t *testing.T) {
 		delete(st.Active, electronhub)
 		return nil
 	})
-	resp, _ = f.chat("auto-free")
-	want(t, "kitani-only auto-free works", resp.StatusCode, 200)
+	ctxLen, outLen = autoInfo()
+	want(t, "kitani-only context", ctxLen, 32_768)
+	want(t, "kitani-only output", outLen, 4_096)
 }
 
 func TestRefreshSkipsKeylessProviders(t *testing.T) {

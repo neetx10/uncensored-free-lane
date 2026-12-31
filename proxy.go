@@ -206,26 +206,18 @@ func (rt *Router) publicID(m Model) string {
 	return m.ID
 }
 
-// autoModels leaves manual-only (small-context) providers out of auto-free when
-// at least one larger provider model is available, so they do not shrink
-// auto-free's advertised context or output limits.
-func (rt *Router) autoModels(models []Model) []Model {
-	var primary []Model
-	for _, m := range models {
-		if p := rt.catalog.Get(m.Provider); p == nil || !p.manualOnly {
-			primary = append(primary, m)
-		}
-	}
-	if len(primary) > 0 {
-		return primary
-	}
-	return models
-}
-
 // autoJSON advertises the smallest limits among auto-free models, so a
-// conversation still fits after switching models.
+// conversation still fits after switching models. Providers with small limits are
+// not counted unless there is nothing else: auto-free uses them too, and a
+// conversation too long for one of their models skips it.
 func (rt *Router) autoJSON(models []Model) map[string]any {
-	pool := rt.autoModels(models)
+	pool := slices.DeleteFunc(slices.Clone(models), func(m Model) bool {
+		p := rt.catalog.Get(m.Provider)
+		return p != nil && p.smallLimits
+	})
+	if len(pool) == 0 {
+		pool = models
+	}
 	context, output := pool[0].Free.MaxContext, pool[0].Free.MaxOutput
 	for _, m := range pool {
 		context, output = min(context, m.Free.MaxContext), min(output, m.Free.MaxOutput)
@@ -733,7 +725,7 @@ func (rt *Router) candidates(st *State, req *Request) (ids []string, status int,
 		return nil, http.StatusBadRequest, "model_not_free", "That model is not available on the free tier. Use " + autoModel + " or a model from /v1/models."
 	}
 	largest := 0
-	for _, m := range rt.autoModels(models) {
+	for _, m := range models {
 		largest = max(largest, m.Free.MaxContext)
 		if req.Context <= m.Free.MaxContext &&
 			(!req.Tools || slices.Contains(m.Capabilities, "tools")) &&

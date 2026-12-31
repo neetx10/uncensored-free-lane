@@ -85,7 +85,7 @@ type Provider struct {
 	perModelDaily  bool            // true when dailyReqs applies separately to each model
 	sharedDaily    bool            // true when dailyReqs is shared across all keys of the provider
 	resetHourUTC   int             // UTC hour when daily quotas reset (0 = midnight UTC)
-	manualOnly     bool            // leave out of auto-free while other providers have keys (smaller context/output)
+	smallLimits    bool            // its limits are not counted in what auto-free advertises
 	allowFields    map[string]bool // when non-nil, only forward these request fields upstream
 	outputCost     int             // weight of an output token against the daily limit
 	limitNote      string          // short human-readable quota summary for the dashboard
@@ -314,12 +314,11 @@ func NewCatalog(cfg Config) *Catalog {
 			keyPath: "/models", rejected: []int{401, 403},
 			rpm: 20, conc: 2,
 			dailyReqs: cfg.InfronDailyReqs, sharedDaily: true,
-			manualOnly:  true,
 			allowFields: infronAllowedFields,
 			balancePath: "/balance",
 			signupURL:   "https://infron.ai/sign-up",
 			limitNote:   strconv.Itoa(cfg.InfronDailyReqs) + " req/UTC day per team · 262K–1M ctx · ZDR · $5 unused balance required",
-			note:        "Requires keeping a $5 minimum team balance (eligibility check only; :free calls cost $0/M and do not spend it). Used by model name while UncensoredLabs or Inferway has a key (skipped by auto-free). Keys of one team share the 1,000/day limit (counted per provider). Always requests :free variants and strips non-function tools and extra paid fields. freelane stops Infron if a reply reports a charge or the account balance falls; also turn off Auto Top Up in Infron's billing page. /v1/models rejects invalid keys (401).",
+			note:        "Requires keeping a $5 minimum team balance (eligibility check only; :free calls cost $0/M and do not spend it). auto-free uses it in your model order. Keys of one team share the 1,000/day limit (counted per provider). Always requests :free variants and strips non-function tools and extra paid fields. freelane stops Infron if a reply reports a charge or the account balance falls; also turn off Auto Top Up in Infron's billing page. /v1/models rejects invalid keys (401).",
 			confirmText: "Infron requires keeping a $5 minimum balance to unlock :free models (not spent by :free requests). Confirm you understand this eligibility rule and that paid un-suffixed models are not used.",
 			fixed: []Model{
 				{
@@ -346,10 +345,10 @@ func NewCatalog(cfg Config) *Catalog {
 			keyPath: "/models", rejected: []int{401, 403},
 			rpm: 20, conc: 2,
 			dailyReqs:   cfg.KitaniDailyReqs,
-			manualOnly:  true,
+			smallLimits: true,
 			signupURL:   "https://kitani.ai/signup",
 			limitNote:   strconv.Itoa(cfg.KitaniDailyReqs) + " req/UTC day, 20 req/min · 32K in / 4K out · 20 img/day · no card",
-			note:        "Email verification only. Used by model name while UncensoredLabs or Inferway has a key (so auto-free keeps larger limits). Free traffic uses leftover capacity and sends prompts, tools and images to OpenAI Moderation before miners (even with ZDR). /v1/models does not validate keys; bad keys fail on first use.",
+			note:        "Email verification only. auto-free uses it in your model order and skips it for conversations too long for it. Free traffic uses leftover capacity and sends prompts, tools and images to OpenAI Moderation before miners (even with ZDR). /v1/models does not validate keys; bad keys fail on first use.",
 			confirmText: "Kitani charges credits if you add any to the account. Confirm this account has no paid credits added (it then returns HTTP 429 at the daily free limit). Also note free-tier requests are checked by OpenAI Moderation before reaching miners.",
 			fixed: []Model{
 				{
@@ -376,10 +375,10 @@ func NewCatalog(cfg Config) *Catalog {
 			keyPath: "/models", rejected: []int{401, 403},
 			rpm: 20, conc: 2,
 			dailyReqs: cfg.MegaNovaDailyReqs, perModelDaily: true,
-			manualOnly:  true,
+			smallLimits: true,
 			signupURL:   "https://console.meganova.ai/register",
 			limitNote:   strconv.Itoa(cfg.MegaNovaDailyReqs) + " req/UTC day per model · 20 req/min · text RP only · no card",
-			note:        "Tier 1 email signup, no card (turn off \"Allow paid usage after free Quota\" in MegaNova). Used by model name while UncensoredLabs or Inferway has a key (so auto-free keeps larger limits). Community unmoderated RP fine-tunes without tools or vision. /v1/models does not validate keys; bad keys fail on first use.",
+			note:        "Tier 1 email signup, no card (turn off \"Allow paid usage after free Quota\" in MegaNova). auto-free uses it in your model order, for requests without tools or images that fit. Community unmoderated RP fine-tunes without tools or vision. /v1/models does not validate keys; bad keys fail on first use.",
 			confirmText: "Turn off \"Allow paid usage after free Quota\" in your MegaNova dashboard, or confirm this account has no funds added.",
 			fixed: []Model{
 				{
@@ -421,10 +420,10 @@ func NewCatalog(cfg Config) *Catalog {
 			keyPath: "/models", rejected: []int{401, 403},
 			rpm: 5, conc: 1,
 			dailyReqs: cfg.ElectronHubDailyReqs, resetHourUTC: 21,
-			manualOnly:  true,
+			smallLimits: true,
 			signupURL:   "https://app.electronhub.ai",
 			limitNote:   strconv.Itoa(cfg.ElectronHubDailyReqs) + " req/day (10 Neutrinos, resets 21:00 UTC) · 5 req/min · Discord verify, no card",
-			note:        "Requires Discord verification (max 3 accounts/IP, 3-min cooldown on 429). Used by model name while UncensoredLabs or Inferway has a key (so auto-free keeps larger limits). Hermes 4 70B is lightly aligned, not abliterated. /v1/models does not validate keys; bad keys fail on first use.",
+			note:        "Requires Discord verification (max 3 accounts/IP, 3-min cooldown on 429). auto-free uses it in your model order and skips it for conversations too long for it. Hermes 4 70B is lightly aligned, not abliterated. /v1/models does not validate keys; bad keys fail on first use.",
 			confirmText: "Confirm this ElectronHub account has no paid credits added (or only free Neutrino models are permitted). Note: Hermes 4 70B uses 2 of your 10 daily Neutrinos per request (5 req/day).",
 			fixed: []Model{{
 				ID: "hermes-4-70b", upstreamID: "hermes-4-70b",

@@ -195,7 +195,7 @@ function laneBoard(o, rows) {
     : open === lanes.length ? "All lanes open" : open + " of " + lanes.length + " lanes open";
   const minutes = Math.round(span / 60000);
   return { headline, kind: !open ? "bad" : open === lanes.length ? "good" : "warn", board: panel("Lanes",
-    el("p", { class: "muted" }, "auto-free tries them from the top, but skips Infron, Kitani, MegaNova and ElectronHub while UncensoredLabs or Inferway has a key. Marks show the last " + plural(minutes, "minute") + "."),
+    el("p", { class: "muted" }, "auto-free tries them from the top, skipping any that cannot take the request. Marks show the last " + plural(minutes, "minute") + "."),
     lanes,
     lanes.length > 0 && el("div", { class: "axis", "aria-hidden": "true" }, el("div", null,
       el("span", null, minutes + " min ago"), el("span", null, "now"))),
