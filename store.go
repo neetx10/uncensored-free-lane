@@ -72,6 +72,9 @@ type State struct {
 	Order        []string           `json:"model_order"`
 	SpendStop    map[string]string  `json:"spend_stop"` // provider -> reason
 	Balances     map[string]float64 `json:"balances"`   // key ID -> account balance last seen
+	// SpendResume holds, by key ID, the balance that undoes a stop the balance
+	// watch made. A stop without one waits for an admin.
+	SpendResume map[string]float64 `json:"spend_resume"`
 }
 
 type Store struct {
@@ -120,6 +123,9 @@ func readState(path string) (*State, error) {
 	}
 	if st.Balances == nil {
 		st.Balances = map[string]float64{}
+	}
+	if st.SpendResume == nil {
+		st.SpendResume = map[string]float64{}
 	}
 	if st.Disabled == nil {
 		st.Disabled = map[string]bool{}

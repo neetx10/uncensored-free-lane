@@ -785,6 +785,7 @@ func (rt *Router) modelRoutes(handle handleFunc) {
 		}
 		return nil, rt.change(c, "cleared spend stop", in.Provider, func(st *State) error {
 			delete(st.SpendStop, in.Provider)
+			forgetResume(st, in.Provider)
 			return nil
 		})
 	})
@@ -1032,6 +1033,11 @@ func (rt *Router) keyRoutes(handle handleFunc) {
 		return nil, rt.change(c, "removed provider key", c.st.ProviderKeys[i].Label, func(st *State) error {
 			if i := find(st, id); i >= 0 {
 				p := st.ProviderKeys[i].Provider
+				// Its balance can no longer be read, so a stop stays.
+				forgetResume(st, p)
+				if why := st.SpendStop[p]; why != "" {
+					st.SpendStop[p] = strings.TrimSuffix(why, restartsItself)
+				}
 				st.ProviderKeys = slices.Delete(st.ProviderKeys, i, i+1)
 				if st.Active[p] == id {
 					delete(st.Active, p) // never switch accounts automatically

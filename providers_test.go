@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -582,11 +583,85 @@ func TestInfronBalanceWatch(t *testing.T) {
 	want(t, "nothing is sent after a fall", f.sent(), "")
 
 	// Starting it again keeps it going until the balance falls once more.
-	if err := f.rt.store.Update(func(st *State) error { delete(st.SpendStop, infron); return nil }); err != nil {
-		t.Fatal(err)
-	}
+	admin := signIn(t, f, "ad", Admin)
+	status, body := admin.call("POST", "/spend-stop/clear", `{"provider":"infron"}`)
+	want(t, "start again "+body, status, 200)
 	stop, _, _ = check(`{"credit_balance":7.499765}`)
 	want(t, "same balance after a restart", stop, "")
+	// What was lost before that start is not waited for any more.
+	stop, _, _ = check(`{"credit_balance":7.4}`)
+	want(t, "another fall "+stop, strings.Contains(stop, restartsItself), true)
+	stop, _, _ = check(`{"credit_balance":7.499765}`)
+	want(t, "back where it was", stop, "")
+}
+
+// A stop for a fallen balance undoes itself only when the money is all back and
+// nothing else stopped the provider.
+func TestBalanceStopUndoesItself(t *testing.T) {
+	var f *fixture
+	var p *Provider
+	balance := func(values ...string) (stop string) {
+		t.Helper()
+		for _, v := range values {
+			f.mu.Lock()
+			f.balance = `{"credit_balance":` + v + `}`
+			f.mu.Unlock()
+			f.rt.checkBalances(context.Background())
+		}
+		st, _ := f.rt.store.View()
+		return st.SpendStop[infron]
+	}
+	start := func() {
+		f = setup(t, always)
+		addProviderKey(f, infron, "ik1", infronKey)
+		p = f.rt.catalog.Get(infron)
+		want(t, "running", balance("10"), "")
+	}
+
+	start()
+	want(t, "stopped", balance("9.9") != "", true)
+	f.chat(ifGlm)
+	want(t, "nothing sent while stopped", f.sent(), "")
+	want(t, "only partly back", balance("9.95") != "", true)
+	want(t, "fallen again", balance("9.8") != "", true)
+	want(t, "the first level is still the one", balance("9.9") != "", true)
+	want(t, "all back", balance("10"), "")
+	resp, _ := f.chat(ifGlm)
+	want(t, "sent again", resp.StatusCode, 200)
+	var log []string
+	f.rt.audit.Read(func(line []byte) bool {
+		var a Audit
+		json.Unmarshal(line, &a)
+		if a.User == "system" {
+			log = append(log, a.Action)
+		}
+		return true
+	})
+	want(t, "every change is listed", slices.Contains(log, "balance changed from $9.9 to $10"), true)
+	want(t, "and the restart", slices.Contains(log, "spend guard started forwarding again"), true)
+
+	start()
+	balance("9.9")
+	stop := balance("60")
+	want(t, "money added leaves it to the admin", stop != "" && !strings.Contains(stop, restartsItself), true)
+	want(t, "even if it comes down to the old level", balance("10") != "", true)
+
+	start()
+	f.rt.spendStop(p, "a reply reported a charge.", "m")
+	want(t, "a fall on top of a charge", balance("9.9", "10") != "", true)
+
+	start()
+	balance("9.9")
+	f.rt.spendStop(p, "a reply reported a charge.", "m")
+	want(t, "a charge on top of a fall", balance("10") != "", true)
+
+	start()
+	balance("9.9")
+	admin := signIn(t, f, "ad", Admin)
+	status, body := admin.call("DELETE", "/keys/ik1", "")
+	want(t, "removed "+body, status, 200)
+	st, _ := f.rt.store.View()
+	want(t, "removing the key keeps the stop", st.SpendStop[infron] != "" && len(st.SpendResume) == 0, true)
 }
 
 func TestInfronModelsFollowItsList(t *testing.T) {

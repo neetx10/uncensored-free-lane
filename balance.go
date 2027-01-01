@@ -10,8 +10,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -100,37 +102,106 @@ func (rt *Router) checkBalances(ctx context.Context) {
 	}
 }
 
-// compareBalance stops the provider if a balance fell since it was last seen.
-// The last one is saved, so a fall during a restart is noticed too.
+// restartsItself ends the reason of a stop that a returning balance undoes.
+const restartsItself = " It starts again by itself if the balance returns to what it was."
+
+// compareBalance stops the provider if a balance fell since it was last seen,
+// and starts it again once the balance is back at exactly what it was, as when
+// a hold is released. Only a stop made here is undone that way. The last balance
+// is saved, so a fall or a return during a restart is noticed too.
 func (rt *Router) compareBalance(p *Provider, k ProviderKey, balance float64) {
 	st, err := rt.store.View()
 	if err != nil {
 		return
 	}
-	before, known := st.Balances[k.ID]
-	if known && balance == before {
+	if before, known := st.Balances[k.ID]; known && balance == before {
 		return
 	}
-	if known && balance < before-1e-9 {
-		reason := "the balance of key " + strconv.Quote(k.Label) + " fell from " + dollars(before) + " to " + dollars(balance) + ". Check the provider account's activity."
-		if rt.spendStop(p, reason, k.Label) != nil {
-			return // compare again next time
+	var before float64
+	var known, again bool
+	var reason string
+	err = rt.store.Update(func(st *State) error {
+		before, known = st.Balances[k.ID]
+		st.Balances[k.ID] = balance
+		level, waiting := st.SpendResume[k.ID]
+		switch {
+		case waiting && math.Abs(balance-level) < 1e-9:
+			delete(st.SpendResume, k.ID)
+			if st.SpendStop[p.ID] != "" && !waitingForBalance(st, p.ID) {
+				delete(st.SpendStop, p.ID)
+				again = true
+			}
+		case waiting && balance > level:
+			// Money was added, so what happened is for the admin to judge.
+			forgetResume(st, p.ID)
+			if why := st.SpendStop[p.ID]; why != "" {
+				st.SpendStop[p.ID] = strings.TrimSuffix(why, restartsItself)
+			}
+		case known && balance < before-1e-9:
+			reason = "the balance of key " + strconv.Quote(k.Label) + " fell from " + dollars(before) + " to " + dollars(balance) + ". Check the provider account's activity."
+			if st.SpendStop[p.ID] == "" {
+				forgetResume(st, p.ID)
+			}
+			// A stop for another reason goes on waiting for an admin.
+			if st.SpendStop[p.ID] == "" || waitingForBalance(st, p.ID) {
+				if !waiting {
+					st.SpendResume[k.ID] = before
+				}
+				reason += restartsItself
+			}
+			st.SpendStop[p.ID] = reason
 		}
-	}
-	if err := rt.store.Update(func(st *State) error { st.Balances[k.ID] = balance; return nil }); err != nil {
+		return nil
+	})
+	if err != nil {
 		slog.Error("cannot save the balance", "err", err)
+		return // compare again next time
+	}
+	if known && balance != before {
+		change := "balance changed from " + dollars(before) + " to " + dollars(balance)
+		slog.Info("account "+change, "provider", p.ID, "key", k.Label)
+		rt.audit.Write(Audit{time.Now(), "system", change, k.Label})
+	}
+	if reason != "" {
+		rt.audit.Write(Audit{time.Now(), "system", "spend guard stopped forwarding", k.Label})
+		slog.Error("SPEND GUARD: "+reason, "provider", p.ID)
+	}
+	if again {
+		rt.audit.Write(Audit{time.Now(), "system", "spend guard started forwarding again", k.Label})
+		slog.Warn("SPEND GUARD: the balance is back, so forwarding has started again", "provider", p.ID)
+	}
+}
+
+// waitingForBalance reports whether a balance coming back would undo the
+// provider's stop.
+func waitingForBalance(st *State, provider string) bool {
+	return slices.ContainsFunc(st.ProviderKeys, func(k ProviderKey) bool {
+		_, waiting := st.SpendResume[k.ID]
+		return waiting && k.Provider == provider
+	})
+}
+
+// forgetResume leaves any stop of the provider for an admin to undo.
+func forgetResume(st *State, provider string) {
+	for _, k := range st.ProviderKeys {
+		if k.Provider == provider {
+			delete(st.SpendResume, k.ID)
+		}
 	}
 }
 
 // spendStop stops all forwarding to a provider until an admin starts it again.
-func (rt *Router) spendStop(p *Provider, reason, target string) error {
-	err := rt.store.Update(func(st *State) error { st.SpendStop[p.ID] = reason; return nil })
+func (rt *Router) spendStop(p *Provider, reason, target string) {
+	err := rt.store.Update(func(st *State) error {
+		st.SpendStop[p.ID] = reason
+		forgetResume(st, p.ID)
+		return nil
+	})
 	if err != nil {
 		slog.Error("cannot save spend stop", "err", err)
 	}
 	rt.audit.Write(Audit{time.Now(), "system", "spend guard stopped forwarding", target})
 	slog.Error("SPEND GUARD: "+reason, "provider", p.ID)
-	return err
 }
 
 // balanceStatus tells the dashboard whether the watch is working.
