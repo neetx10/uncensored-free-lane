@@ -6,6 +6,9 @@ const RANK = { viewer: 1, operator: 2, admin: 3 };
 const LANE_MS = 15 * 60 * 1000;
 let me = null, tab = "Overview", shownTab = "", timer = null, newKey = null, proxyEdit = "", keyProvider = "";
 const filters = { agent: "", model: "", errors: false, days: 7 };
+// Provider key groups folded away, remembered by this browser.
+let folded = new Set();
+try { folded = new Set(JSON.parse(localStorage.getItem("freelane.folded"))); } catch {}
 
 function build(e, props, kids) {
   for (const [k, v] of Object.entries(props || {})) {
@@ -292,11 +295,11 @@ const views = {
         return [
           el("div", { class: "stack" }, at.toLocaleTimeString(), el("small", null, at.toLocaleDateString())), r.agent, r.requested,
           el("div", { class: "chain" }, (r.attempts || []).map((a, i) => [i > 0 && "→",
-            pill(a.result === "ok" ? "good" : "bad", a.model + (a.key ? " [" + a.key + "]" : "") + (a.result === "ok" ? "" : ": " + a.result) +
+            pill(a.result === "ok" ? "good" : a.result === "client left" ? "idle" : "bad", a.model + (a.key ? " [" + a.key + "]" : "") + (a.result === "ok" ? "" : ": " + a.result) +
               (a.retry_after_s ? " · asked to wait " + howLong(a.retry_after_s) : "") + " · " + secs(a.ms))]),
           // What the provider said when it turned a key away, or why a proxy failed, once each.
           [...new Set((r.attempts || []).map(a => a.reason).filter(Boolean))].map(t => el("small", { class: "reason" }, t))),
-          pill(r.status >= 400 ? "bad" : "good", r.status + " " + r.outcome),
+          pill(r.outcome === "client_left" ? "idle" : r.status >= 400 ? "bad" : "good", r.status + " " + r.outcome),
           el("div", { class: "stack" }, num(r.tokens_in) + " / " + num(r.tokens_out), r.tokens_cached > 0 && el("small", null, num(r.tokens_cached) + " cached")),
           el("div", { class: "stack" }, secs(r.total_ms), r.wait_ms >= 100 && el("small", null, "waited " + secs(r.wait_ms))),
         ];
@@ -415,42 +418,38 @@ const views = {
     providerSelect.addEventListener("change", updateHint);
     updateHint();
 
-    const labelInput = el("input", { name: "label", type: "text", placeholder: "Label", "aria-label": "Label", autocomplete: "off" });
-    const keyInput = el("input", { name: "key", type: "password", placeholder: "API key", "aria-label": "API key", autocomplete: "new-password" });
-    const proxyInput = el("input", { name: "proxy_url", type: "text", placeholder: "Proxy URL (optional)", "aria-label": "Proxy URL (optional)",
-      autocomplete: "off", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
-    const addForm = el("form", { class: "row", onsubmit: async ev => {
-      ev.preventDefault();
-      const target = ev.target, d = Object.fromEntries(new FormData(target));
-      try {
-        const p = byId[d.provider];
-        let free_only = false;
-        if (p?.needs_free_confirm) {
-          free_only = confirm(p.confirm_text || ("Confirm this " + p.name + " key cannot spend money."));
-          if (!free_only) return;
-        }
-        await api("POST", "/keys", { ...d, free_only });
-        const keep = d.provider;
-        target.reset();
-        providerSelect.value = keep;
-        updateHint();
-        document.activeElement.blur();
-        await render();
-      } catch (e) { failed(e, target); }
-    } },
-      providerSelect, labelInput, keyInput, proxyInput,
-      button("Test proxy", ev => runTest({
-        provider: providerSelect.value,
-        proxy_url: proxyInput.value,
-      }, ev.currentTarget)),
-      el("button", { class: "primary" }, "Add key"));
-
-    const selectForAdd = id => {
-      providerSelect.value = id;
-      updateHint();
-      addForm.scrollIntoView({ behavior: "smooth", block: "center" });
-      labelInput.focus({ preventScroll: true });
+    // The form at the top chooses the provider; each group's own is already set.
+    const keyForm = (provider, attrs, before, after) => {
+      const field = (name, type, hint, more) => el("input", { name, type, placeholder: hint, "aria-label": hint, autocomplete: "off", ...more });
+      const proxy = field("proxy_url", "text", "Proxy URL (optional)", { autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
+      return el("form", { ...attrs, onsubmit: async ev => {
+        ev.preventDefault();
+        const target = ev.target, d = { ...Object.fromEntries(new FormData(target)), provider: provider() };
+        try {
+          const p = byId[d.provider];
+          let free_only = false;
+          if (p?.needs_free_confirm) {
+            free_only = confirm(p.confirm_text || ("Confirm this " + p.name + " key cannot spend money."));
+            if (!free_only) return;
+          }
+          await api("POST", "/keys", { ...d, free_only });
+          const keep = providerSelect.value;
+          target.reset();
+          providerSelect.value = keep;
+          updateHint();
+          document.activeElement.blur();
+          await render();
+        } catch (e) { failed(e, target); }
+      } },
+        before,
+        field("label", "text", "Label"),
+        field("key", "password", "API key", { autocomplete: "new-password" }),
+        proxy,
+        button("Test proxy", ev => runTest({ provider: provider(), proxy_url: proxy.value }, ev.currentTarget)),
+        el("button", { class: "primary" }, "Add key"),
+        after);
     };
+    const addForm = keyForm(() => providerSelect.value, { class: "row" }, providerSelect);
 
     const editing = keys.find(k => k.id === proxyEdit);
     // Shown as typed, so that a mistake can be seen and corrected.
@@ -480,10 +479,31 @@ const views = {
         },
       }, el("i", { "aria-hidden": "true" }));
 
-      return el("section", { class: "panel key-group", "data-provider": p.id },
+      // "+ Add key" opens this inside the group, so the page stays where it is.
+      const own = keyForm(() => p.id, { class: "row new-key-row", "aria-label": "Add a " + p.name + " key", hidden: true }, null,
+        button("Cancel", () => {
+          own.reset();
+          own.hidden = true;
+          statuses.get(own)?.remove();
+          statuses.delete(own);
+        }));
+      const shut = folded.has(p.id);
+      // Folding changes what is there, without a redraw that would empty a form.
+      const show = open => {
+        if (open) folded.delete(p.id); else folded.add(p.id);
+        try { localStorage.setItem("freelane.folded", JSON.stringify([...folded])); } catch {}
+        section.classList.toggle("shut", !open);
+        fold.setAttribute("aria-expanded", String(open));
+        body.hidden = !open;
+        if (!open) own.hidden = true;
+      };
+      const fold = el("button", { type: "button", class: "fold", "aria-expanded": String(!shut), "aria-controls": "keys-" + p.id,
+        onclick: () => show(folded.has(p.id)) }, p.name);
+      const body = el("div", { class: "group-body", id: "keys-" + p.id, hidden: shut });
+      const section = el("section", { class: "panel key-group" + (shut ? " shut" : ""), "data-provider": p.id },
         el("header", { class: "group-head" },
           el("div", { class: "group-title" },
-            el("h2", null, p.name),
+            el("h2", null, fold),
             el("code", { class: "handle" }, p.handle),
             pill(mine.length ? "good" : "idle", plural(mine.length, "key")),
             p.spend_stop && pill("bad", "stopped")),
@@ -491,12 +511,19 @@ const views = {
             el("label", { class: "switch-wrap" + (canRotate ? "" : " muted") },
               el("span", null, "Rotate"), toggle),
             signupLink(p.signup_url),
-            button("+ Add key", () => selectForAdd(p.id)))),
+            button("+ Add key", () => {
+              show(true);
+              own.hidden = false;
+              own.elements.label.focus();
+            }))),
+        // Warnings stay in sight when the group is folded.
         p.spend_stop && el("p", { class: "error" }, p.name + " is stopped: " + p.spend_stop),
+        p.balance_problem && el("p", { class: "error" }, p.balance_problem),
+        own, body);
+      body.append(...[
         el("p", { class: "muted group-meta" }, p.limit_note),
         p.note && el("small", { class: "group-note" }, p.note),
         p.balance_watch && el("small", { class: "group-note" }, p.balance_watch),
-        p.balance_problem && el("p", { class: "error" }, p.balance_problem),
         mine.length
           ? table(["Label", "Ends in", "Proxy", "Added", "Status", ""], mine.map(k => [
               k.label,
@@ -529,7 +556,8 @@ const views = {
             try { await api("POST", "/keys/" + editing.id + "/proxy", { proxy_url: "" }); proxyEdit = ""; await render(); }
             catch (e) { failed(e, from); }
           }),
-          button("Cancel", () => { proxyEdit = ""; render(); })));
+          button("Cancel", () => { proxyEdit = ""; render(); }))].filter(Boolean));
+      return section;
     });
 
     return [

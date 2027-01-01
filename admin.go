@@ -422,7 +422,7 @@ func (rt *Router) adminRoutes(mux *http.ServeMux) {
 			if json.Unmarshal(line, &rec) == nil &&
 				(agent == "" || rec.Agent == agent) &&
 				(model == "" || rec.Model == model) &&
-				(!problems || rec.Status >= 400 || len(rec.Attempts) > 1) {
+				(!problems || rec.failed() || len(rec.Attempts) > 1) {
 				out = append(out, rec)
 			}
 			scanned++

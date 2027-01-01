@@ -346,9 +346,15 @@ func TestInfronFreeSuffixAndQuota(t *testing.T) {
 	for _, shown := range []string{ifGlm + ":free", ifQwen + ":free"} {
 		want(t, "shown with key: "+shown, strings.Contains(body, `"`+shown+`"`), true)
 	}
-	// Never expose un-suffixed paid variants or the non-uncensored cyber model.
+	// Never expose un-suffixed paid variants.
 	want(t, "un-suffixed paid variant hidden", strings.Contains(body, `"`+ifGlm+`"`), false)
-	want(t, "cyber model excluded", strings.Contains(body, "cyber"), false)
+	want(t, "cyber model offered", strings.Contains(body, `"infron/qwen/qwen4-35b-a3b-cyber:free"`), true)
+	free, _ := f.rt.catalog.Free()
+	for _, m := range free {
+		if m.ID == "infron/qwen/qwen4-35b-a3b-cyber" {
+			want(t, "labelled for what it is", m.Classification, "cyber")
+		}
+	}
 
 	// Always sends exact :free ID upstream and counts against the shared team pool.
 	resp, _ := f.chat(ifGlm + ":free")
@@ -626,7 +632,6 @@ func TestInfronModelsFollowItsList(t *testing.T) {
 		changed("a/shown-uncensored:free", `"is_display_only":false`, `"is_display_only":true`),
 		changed("a/nowhere-uncensored:free", `"providers":[`, `"providers":[],"x":[`),
 		good("uncensored-lab/plain:free"),
-		good("qwen/qwen4-35b-a3b-cyber:free"),
 		`42`, `{"id":"a/odd-uncensored:free","context_length":"big"}`,
 		good("a/kept-one-abliterated:free"),
 	), "infron/a/kept-one-abliterated")

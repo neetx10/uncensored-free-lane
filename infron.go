@@ -7,7 +7,9 @@ import (
 )
 
 // infronModel reads one entry of Infron's model list and offers it only if it
-// costs nothing, keeps no data and is named as answering without refusals.
+// costs nothing, keeps no data and is named as uncensored, abliterated or a
+// cyber security model. The last still refuses what it takes to be unauthorized,
+// so it is labelled as what it is.
 // Infron adds and drops models often, so there is no built-in list of them, and
 // anything the entry leaves out counts against it.
 func infronModel(raw []byte) (Model, bool) {
@@ -55,6 +57,8 @@ func infronModel(raw []byte) (Model, bool) {
 		class = "abliterated"
 	case strings.Contains(name, "uncensored"):
 		class = "uncensored"
+	case strings.Contains(name, "cyber"):
+		class = "cyber"
 	default:
 		return Model{}, false
 	}

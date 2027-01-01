@@ -777,3 +777,65 @@ func TestTooLongStillAsksAnotherProviderOfTheSameSize(t *testing.T) {
 	want(t, "the caller is told why "+body, strings.Contains(body, `"code":"context_length_exceeded"`), true)
 	want(t, "each asked once", f.sent(), "b:free,x/same-uncensored:free,a:free")
 }
+
+// An agent that gives up on a request says nothing about the model or the key:
+// neither is rested, and it is not counted as an error.
+func TestClientLeavingCostsNothing(t *testing.T) {
+	arrived := make(chan struct{}, 2)
+	f := setup(t, func(w http.ResponseWriter, r *http.Request, _ string, n int) {
+		if n > 2 {
+			ok(w)
+			return
+		}
+		if n == 2 { // leaves part way through the reply
+			w.Header().Set("X-UL-Tier", "free")
+			io.WriteString(w, "data: {\"choices\":[]}\n\n")
+			http.NewResponseController(w).Flush()
+		}
+		arrived <- struct{}{}
+		<-r.Context().Done()
+	})
+
+	for i, stream := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		req, _ := http.NewRequestWithContext(ctx, "POST", f.url+"/v1/chat/completions",
+			strings.NewReader(fmt.Sprintf(`{"model":"auto-free","stream":%t,"messages":[{"role":"user","content":"leave %d"}]}`, stream, i)))
+		req.Header.Set("Authorization", "Bearer "+f.key)
+		started, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return
+			}
+			defer resp.Body.Close()
+			resp.Body.Read(make([]byte, 1))
+			close(started)
+			io.Copy(io.Discard, resp.Body)
+		}()
+		<-arrived
+		if stream {
+			<-started
+		}
+		cancel()
+		<-done
+		for limit := time.Now().Add(5 * time.Second); len(f.records()) <= i; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(limit) {
+				t.Fatal("the request was not logged")
+			}
+		}
+		rec := f.records()[i]
+		want(t, "outcome", rec.Outcome, "client_left")
+		want(t, "not an error", rec.failed(), false)
+		want(t, "no failure", f.rt.health.Snapshot("a").Failures, 0)
+		want(t, "no rest", f.rt.health.Snapshot("a").Until.IsZero(), true)
+	}
+	for _, row := range f.rt.usage.Rows(1) {
+		want(t, "errors in the totals", row.Errors, 0)
+	}
+
+	f.sent()
+	resp, _ := f.chat("auto-free")
+	want(t, "status", resp.StatusCode, 200)
+	want(t, "the same model and key are used next", f.sent(), "a:free")
+}

@@ -173,6 +173,10 @@ type Audit struct {
 	Target string    `json:"target,omitempty"`
 }
 
+// failed reports whether the request ended in an error. A caller that gave up
+// waiting is not an error of the model or the key.
+func (r Record) failed() bool { return r.Status >= 400 && r.Outcome != "client_left" }
+
 // --- daily usage totals ---
 
 type Counter struct {
@@ -217,7 +221,7 @@ func (u *Usage) Add(r Record) {
 		u.days[day][key] = c
 	}
 	c.Requests++
-	if r.Status >= 400 {
+	if r.failed() {
 		c.Errors++
 	}
 	c.TokensIn += r.TokensIn
