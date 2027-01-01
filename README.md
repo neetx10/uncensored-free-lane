@@ -39,7 +39,7 @@ You can turn on **rotation** for a provider group. Requests then take its keys o
 
 - Checks the providers' model lists every 5 minutes. UncensoredLabs says which models are free; the others use curated uncensored/abliterated/RP lists verified against each provider's published `/models` catalog.
 - `auto-free` picks among the free models of every provider with a key; you can also ask for any free model by ID.
-- Tries another model when one fails, and rests a failing model (30 s, 1, 2, then 5 minutes). A request too long for one model moves to one with a larger context. If the larger ones are only busy, the reply is `larger_model_busy` (try again), not `context_length_exceeded`.
+- Tries another model when one fails, and rests a failing model (30 s, 1, 2, then 5 minutes). A request too long for one model moves to one with a larger context, or to another provider's model of the same size, since providers count differently. If the larger ones are only busy, the reply is `larger_model_busy` (try again), not `context_length_exceeded`.
 - Logs input, output and cached tokens for each request, as far as the provider reports them.
 - The dashboard works on phones, and every response asks search engines not to index it.
 - Pictures go to models that accept them. Audio is not supported and is refused with `audio_not_supported`.

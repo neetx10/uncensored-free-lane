@@ -1113,6 +1113,23 @@ func (rt *Router) noRoomierThan(model string) (ids []string) {
 	return ids
 }
 
+// tooSmallAfter lists what is not worth asking once model has found a request
+// too long: every smaller model, and its own provider's models of the same size.
+// Providers count differently, so another one's model of that size is still asked.
+func (rt *Router) tooSmallAfter(model string) []string {
+	free, _ := rt.catalog.Free()
+	i := slices.IndexFunc(free, func(m Model) bool { return m.ID == model })
+	if i < 0 {
+		return []string{model}
+	}
+	refused := free[i]
+	return slices.DeleteFunc(rt.noRoomierThan(model), func(id string) bool {
+		return slices.ContainsFunc(free, func(m Model) bool {
+			return m.ID == id && m.Provider != refused.Provider && m.Free.MaxContext == refused.Free.MaxContext
+		})
+	})
+}
+
 // refused handles an error status from the provider.
 func (rt *Router) refused(w http.ResponseWriter, c *call, lane string, provider *Provider, siblings []string, resp *http.Response,
 	note func(int, string), fail func(int, string, time.Duration, *failure) (verdict, *failure)) (verdict, *failure) {
@@ -1148,7 +1165,7 @@ func (rt *Router) refused(w http.ResponseWriter, c *call, lane string, provider 
 		// take it; if none does, the caller gets this answer and can shorten.
 		rt.health.Abandon(model)
 		note(status, code)
-		f.drop = rt.noRoomierThan(model)
+		f.drop = rt.tooSmallAfter(model)
 		return skip, f
 	case provider.ID == infron && strings.Contains(strings.ToLower(e.Error.Message), "free model daily limit exceeded"):
 		rt.health.Abandon(model)

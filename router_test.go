@@ -738,3 +738,42 @@ func TestBusyBiggerModelIsNotTooLong(t *testing.T) {
 	want(t, "an exact model keeps its own answer", resp.StatusCode, 400)
 	want(t, "exact code", strings.Contains(body, `"code":"context_length_exceeded"`), true)
 }
+
+// Providers count differently: after one says "too long", another's model of the
+// same size is still asked, but its smaller ones and the first one's others are not.
+func TestTooLongStillAsksAnotherProviderOfTheSameSize(t *testing.T) {
+	refuse := map[string]bool{"b": true}
+	f := setup(t, func(w http.ResponseWriter, _ *http.Request, m string, _ int) {
+		if refuse[m] {
+			fail(w, 400, "context_length_exceeded", "")
+			return
+		}
+		ok(w)
+	})
+	addProviderKey(f, infron, "ik1", infronKey)
+	f.mu.Lock()
+	f.infronList = infronEntry("x/less-uncensored:free", 500, 100) + "," + infronEntry("x/same-uncensored:free", 1000, 100)
+	f.mu.Unlock()
+	if err := f.rt.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.rt.store.Update(func(st *State) error {
+		st.Order = []string{"b", "c", "infron/x/less-uncensored", "infron/x/same-uncensored", "a"}
+		return nil
+	})
+
+	resp, _ := f.chat("auto-free")
+	want(t, "status", resp.StatusCode, 200)
+	want(t, "the other provider's same size", f.sent(), "b:free,x/same-uncensored:free")
+
+	refuse = map[string]bool{"b": true, "x/same-uncensored": true}
+	resp, _ = f.chat("auto-free")
+	want(t, "status with a bigger one left", resp.StatusCode, 200)
+	want(t, "then the bigger one", f.sent(), "b:free,x/same-uncensored:free,a:free")
+
+	refuse["a"] = true
+	resp, body := f.chat("auto-free")
+	want(t, "status when nothing fits", resp.StatusCode, 400)
+	want(t, "the caller is told why "+body, strings.Contains(body, `"code":"context_length_exceeded"`), true)
+	want(t, "each asked once", f.sent(), "b:free,x/same-uncensored:free,a:free")
+}
